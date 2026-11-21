@@ -1,4 +1,4 @@
-"""Non-interactive local execution adapters for Codex CLI and Google Antigravity CLI."""
+"""Non-interactive local execution adapters for Codex, Claude Code, and Google Antigravity."""
 import asyncio
 from contextlib import suppress
 import json
@@ -15,15 +15,19 @@ import sys
 import tempfile
 import time
 
-from .result import load_staged_actions, write_cli_output_schema, validate_actions
+from jsonschema import Draft7Validator
+
+from .result import CLI_OUTPUT_SCHEMA, load_staged_actions, write_cli_output_schema, validate_actions
 
 log = logging.getLogger("wuzapi_cli_runner")
 
-SUPPORTED_ENGINES = {"codex", "antigravity"}
 DEFAULT_BINARIES = {
     "codex": "/usr/local/bin/codex",
+    "claude": "/usr/local/bin/claude",
     "antigravity": "/usr/local/bin/agy",
 }
+SUPPORTED_ENGINES = frozenset(DEFAULT_BINARIES)
+CLAUDE_OUTPUT_VALIDATOR = Draft7Validator(CLI_OUTPUT_SCHEMA)
 MAX_PROMPT_BYTES = 30_000
 MAX_OUTPUT_BYTES = 256 * 1024
 MAX_STREAM_BYTES = 1024 * 1024
@@ -52,11 +56,16 @@ def redact_log_text(text):
 
 
 def resolve_cli_binary(config, engine=None):
-    engine = engine or config.get("engine", "codex")
-    if engine not in SUPPORTED_ENGINES:
+    if engine is None:
+        engine = config.get("engine", "codex")
+    if not isinstance(engine, str) or engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported CLI engine: {engine}")
     specific_key = f"{engine}_bin"
-    binary = config.get(specific_key) or config.get("cli_bin") or DEFAULT_BINARIES[engine]
+    binary = config.get(specific_key)
+    if binary is None:
+        binary = config.get("cli_bin")
+    if binary is None:
+        binary = DEFAULT_BINARIES[engine]
     if not isinstance(binary, str) or not Path(binary).is_absolute():
         raise ValueError("CLI binary path must be absolute")
     return binary
@@ -225,6 +234,26 @@ def build_codex_command(binary, schema_path, result_path, *, model=None, image_p
     return cmd
 
 
+def build_claude_command(binary, *, model=None):
+    if not isinstance(binary, str) or not Path(binary).is_absolute():
+        raise ValueError("Claude binary must be an absolute path")
+    cmd = [
+        binary,
+        "--print",
+        "--bare",
+        "--tools",
+        "",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+        "--json-schema",
+        json.dumps(CLI_OUTPUT_SCHEMA, separators=(",", ":")),
+    ]
+    if model:
+        cmd.append(f"--model={model}")
+    return cmd
+
+
 def build_antigravity_command(binary, schema_path, *, timeout=90, sandbox=True, model=None):
     if not isinstance(binary, str) or not Path(binary).is_absolute():
         raise ValueError("Antigravity binary must be an absolute path")
@@ -232,6 +261,7 @@ def build_antigravity_command(binary, schema_path, *, timeout=90, sandbox=True, 
         raise ValueError("Antigravity sandbox is mandatory")
     cmd = [
         binary,
+        "-p",
         "--input-format",
         "stream-json",
         "--output-format",
@@ -265,6 +295,7 @@ def classify_cli_error(returncode, stdout_text="", stderr_text="", detail_text="
             "authentication",
             "invalid api key",
             "invalid_api_key",
+            "anthropic_api_key",
             "token expired",
             "expired token",
             "credentials",
@@ -357,6 +388,33 @@ def parse_codex_output(result_path, *, allowed_dir=None, allowed_url_hosts=None)
         normalized = _validate_structured_payload(parsed, allowed_url_hosts=allowed_url_hosts)
         return {"ok": True, "answer": normalized, "error": None}
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {"ok": False, "answer": None, "error": "invalid_output"}
+
+
+def parse_claude_output(stdout_bytes, *, returncode=0, stderr_text="", allowed_url_hosts=None):
+    if len(stdout_bytes) > MAX_OUTPUT_BYTES:
+        return {"ok": False, "answer": None, "error": "output_too_large"}
+    if returncode != 0:
+        error = classify_cli_error(returncode, stdout_bytes.decode("utf-8", errors="replace"), stderr_text)
+        return {"ok": False, "answer": None, "error": error}
+    if not stdout_bytes.strip():
+        return {"ok": False, "answer": None, "error": "missing_output"}
+    try:
+        stdout_text = stdout_bytes.decode("utf-8")
+        result = json.loads(stdout_text)
+        if not isinstance(result, dict) or result.get("type") != "result":
+            raise ValueError("invalid Claude result")
+        if result.get("is_error") is not False or result.get("subtype") != "success":
+            error = classify_cli_error(1, stdout_text, stderr_text)
+            return {"ok": False, "answer": None, "error": "provider_error" if error == "cli_exit_error" else error}
+        structured = result.get("structured_output")
+        if structured is None:
+            return {"ok": False, "answer": None, "error": "missing_output"}
+        if not CLAUDE_OUTPUT_VALIDATOR.is_valid(structured):
+            raise ValueError("invalid Claude structured output")
+        normalized = _validate_structured_payload(structured, allowed_url_hosts=allowed_url_hosts)
+        return {"ok": True, "answer": normalized, "error": None}
+    except (ValueError, TypeError, RecursionError):
         return {"ok": False, "answer": None, "error": "invalid_output"}
 
 
@@ -480,7 +538,7 @@ def build_outer_sandbox_command(
     guest_cmd = [guest_executable, *cmd[1:]]
     path_flags = {"--image", "--output-schema", "-o"}
     for index, arg in enumerate(guest_cmd[:-1]):
-        if arg in path_flags:
+        if arg in path_flags or (arg == "--json-schema" and Path(guest_cmd[index + 1]).is_absolute()):
             guest_cmd[index + 1] = _guest_path(guest_cmd[index + 1], root)
 
     guest_env = dict(env)
@@ -750,7 +808,7 @@ async def run_cli_turn(
 ):
     now = time.time() if now is None else now
     engine = config.get("engine", "codex")
-    if engine not in SUPPORTED_ENGINES:
+    if not isinstance(engine, str) or engine not in SUPPORTED_ENGINES:
         return {"ok": False, "answer": None, "error": "invalid_engine"}
 
     civ = config.get("context_isolation_verified")
@@ -760,9 +818,10 @@ async def run_cli_turn(
     if config.get("antigravity_multimodal_enabled", False) is not False:
         return {"ok": False, "answer": None, "error": "multimodal_unsupported"}
 
-    if engine == "antigravity":
-        if config.get("antigravity_sandbox", True) is not True:
-            return {"ok": False, "answer": None, "error": "sandbox_required"}
+    if engine == "antigravity" and config.get("antigravity_sandbox", True) is not True:
+        return {"ok": False, "answer": None, "error": "sandbox_required"}
+    if engine != "codex":
+        # The Codex canary does not authorize other executors.
         if runner is None:
             return {"ok": False, "answer": None, "error": "context_isolation_unverified"}
         if media_path:
@@ -793,7 +852,8 @@ async def run_cli_turn(
         results_job_dir.mkdir(mode=0o700)
         cli_home = run_dir / "cli-home"
         cli_home.mkdir(mode=0o700)
-        schema_path = write_cli_output_schema(run_dir / "schema.json")
+        if engine != "claude":
+            schema_path = write_cli_output_schema(run_dir / "schema.json")
         result_path = run_dir / "resultado.json"
 
         staged_image = None
@@ -812,6 +872,9 @@ async def run_cli_turn(
                 model=model,
                 image_path=staged_image,
             )
+            stdin_bytes = prompt_bytes
+        elif engine == "claude":
+            cmd = build_claude_command(binary, model=model)
             stdin_bytes = prompt_bytes
         else:
             cmd = build_antigravity_command(
@@ -905,7 +968,8 @@ async def run_cli_turn(
                 allowed_url_hosts=allowed_url_hosts,
             )
 
-        parsed = parse_antigravity_output(
+        parser = parse_claude_output if engine == "claude" else parse_antigravity_output
+        parsed = parser(
             stdout_data,
             returncode=returncode,
             stderr_text=stderr_text,
@@ -913,7 +977,8 @@ async def run_cli_turn(
         )
         if not parsed["ok"]:
             log.warning(
-                "Antigravity CLI failed (code=%s, category=%s)",
+                "CLI failed (engine=%s, code=%s, category=%s)",
+                engine,
                 returncode,
                 parsed["error"],
             )
@@ -928,7 +993,7 @@ async def run_cli_turn(
 
 
 async def probe_cli(engine, binary=None, *, timeout=10, runner=None):
-    if engine not in SUPPORTED_ENGINES:
+    if not isinstance(engine, str) or engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported engine: {engine}")
     binary = binary or DEFAULT_BINARIES[engine]
     if not isinstance(binary, str) or not Path(binary).is_absolute():
@@ -953,12 +1018,13 @@ async def probe_cli(engine, binary=None, *, timeout=10, runner=None):
             raise RuntimeError(f"{engine} --help failed with exit code {rc_h}")
         help_text = (out_h + err_h).decode("utf-8", errors="replace")
 
-        required_flags = (
-            ("--output-schema", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--sandbox")
-            if engine == "codex"
-            else ("--input-format", "--output-format", "--json-schema", "--print-timeout", "--sandbox")
-        )
-        missing = [flag for flag in required_flags if flag not in help_text]
+        required_flags = {
+            "codex": ("--output-schema", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--sandbox"),
+            "claude": ("--print", "--bare", "--tools", "--no-session-persistence", "--output-format", "--json-schema"),
+            "antigravity": ("--input-format", "--output-format", "--json-schema", "--print-timeout", "--sandbox"),
+        }[engine]
+        help_flags = set(re.findall(r"(?<![\w-])--[\w-]+", help_text))
+        missing = [flag for flag in required_flags if flag not in help_flags]
         if missing:
             raise RuntimeError(f"{engine} missing required flags: {missing}")
 
@@ -966,7 +1032,7 @@ async def probe_cli(engine, binary=None, *, timeout=10, runner=None):
             "engine": engine,
             "binary": binary,
             "version": version_text.splitlines()[0] if version_text else "",
-            "sandbox_flag": True,
+            "sandbox_flag": "--sandbox" in help_flags,
             "multimodal_flag": "--image" in help_text if engine == "codex" else False,
             "context_isolation_verified": False,
         }

@@ -200,7 +200,12 @@ Para avaliar o despacho por Codex, configure `"engine": "codex"`, instale
 Codex CLI e Bubblewrap de fontes verificadas e autentique uma conta dedicada.
 Use um caminho absoluto em `"cli_bin"` e configure `"allowed_url_hosts"`
 somente para os domínios HTTPS necessários. A lista vazia bloqueia links.
-Antigravity fica bloqueado em execução real.
+Claude Code e Antigravity têm adaptadores exercitados com runners simulados.
+Em uma implementação futura de execução real, o modo bare do Claude exige
+chave de API do Claude Console e pode gerar cobranças por uso da API.
+O despacho real para Claude exige autenticação isolada e verificação própria.
+Antigravity permanece bloqueado até que suas ferramentas gerais possam ser
+restringidas e verificadas. O canário do Codex é específico desse executor.
 
 **Isolamento operacional obrigatório**: como `-s read-only` no Codex apenas restringe escritas e `--sandbox` no `--help` do CLI não prova por si só bloqueio de leitura de arquivos do mesmo usuário Linux, mantenha `"context_isolation_verified": false` e `"dispatch_enabled": false` até configurar e comprovar no host de destino (com canário sintético) que o subprocesso do CLI não consegue ler as chaves do backend (`/etc/exemplo-atendimento/*.key`) nem o banco SQLite. Só o booleano `true` após essa verificação operacional habilita o gate de despacho.
 

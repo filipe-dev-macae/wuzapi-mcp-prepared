@@ -51,9 +51,9 @@ lista e leia o guia pelo conector antes de operar. Como o Composio pode repassar
 somente ferramentas, não presuma propagação automática das instructions nem
 da extensão Skills até a ZapIA. Veja [mecanismos e limites](SKILLS.md).
 
-## Atendimento local com Codex CLI e Antigravity CLI
+## Atendimento local com CLIs de modelos
 
-O backend em [`attendance/`](../attendance/README.md) substitui o conector local do OpenBot por execução não interativa via **Codex CLI** (`engine="codex"`). Antigravity fica bloqueado em execução real.
+O backend em [`attendance/`](../attendance/README.md) substitui o conector local do OpenBot por execução não interativa via **Codex CLI** (`engine="codex"`). Claude Code (`engine="claude"`) e Antigravity (`engine="antigravity"`) têm adaptadores exercitados com runners simulados. O modo bare do Claude exige chave de API do Claude Console e pode gerar cobranças por uso da API. O despacho real exige autenticação isolada e verificação própria do executor. Antigravity permanece bloqueado até que suas ferramentas gerais possam ser restringidas e verificadas.
 
 Crie uma chave MCP dedicada ao atendimento, restrita aos escopos `read` e `send` e apenas à instância autorizada:
 

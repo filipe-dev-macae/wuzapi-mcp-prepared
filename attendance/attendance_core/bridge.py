@@ -71,7 +71,7 @@ def settings(path):
         value["model"] = model
     else:
         value["model"] = None
-    for bin_key in ("cli_bin", "codex_bin", "antigravity_bin"):
+    for bin_key in ("cli_bin", "codex_bin", "antigravity_bin", "claude_bin"):
         if value.get(bin_key) is not None:
             if not isinstance(value[bin_key], str) or not Path(value[bin_key]).is_absolute():
                 raise ValueError("Caminho do binário CLI deve ser absoluto")
@@ -505,7 +505,7 @@ class Bridge:
         payload["io_managed"] = True
         if (
             not use_legacy_openbot
-            and config["engine"] == "antigravity"
+            and config["engine"] != "codex"
             and payload.get("media_status") == "image_ready"
         ):
             media_path = None

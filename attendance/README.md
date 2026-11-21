@@ -1,6 +1,6 @@
 # Atendimento WuzAPI
 
-Backend de atendimento independente para WhatsApp via WuzAPI e MCP, com execução local não interativa via **Codex CLI** (`codex`) somente quando o isolamento é comprovado. O caminho de execução real do Antigravity (`agy`) permanece bloqueado até que seu conjunto de ferramentas também possa ser restrito e verificado.
+Backend de atendimento independente para WhatsApp via WuzAPI e MCP, com execução local não interativa via **Codex CLI** (`codex`) somente quando o isolamento é comprovado. Os adaptadores de Claude Code (`claude`) e Google Antigravity (`agy`) são exercitados com runners simulados.
 
 Os exemplos mantêm o despacho desabilitado e fechado por padrão (`dispatch_enabled=false`, `context_isolation_verified=false`, `policy_approved=false`, `allow_all_private=false`, `allow_manager=false`, `allowed_chats=[]`, `allowed_url_hosts=[]`).
 
@@ -18,7 +18,7 @@ WhatsApp → WuzAPI → webhook assinado (<= 8 MiB) → backend de atendimento �
                                                    MCP → WuzAPI → WhatsApp
 ```
 
-O backend roda como conta de serviço dedicada, sem `sudo`, com banco SQLite e diretórios próprios. Cada processo de atendimento vincula uma única instância (`len(instance_ids) == 1`). Em operação real, o executor permitido é `engine="codex"`; o modo Antigravity fica apenas nos testes com runner simulado.
+O backend roda como conta de serviço dedicada, sem `sudo`, com banco SQLite e diretórios próprios. Cada processo de atendimento vincula uma única instância (`len(instance_ids) == 1`). Em operação real, o executor permitido é `engine="codex"`; Claude Code e Antigravity permanecem bloqueados para despacho real.
 
 O CLI tem exclusivamente o papel de interpretar a conversa e propor ações estruturadas em JSON. O backend valida o schema e a allowlist de hosts de URLs, resolve destinatário e identificadores a partir do evento autenticado original, aplica as travas de horário comercial, pausa humana e deduplicação, e executa os envios pelo adaptador MCP.
 
@@ -36,7 +36,7 @@ O CLI tem exclusivamente o papel de interpretar a conversa e propor ações estr
 - **Uma execução por trabalho**: cada evento elegível inicia um subprocesso novo, sem shell do backend (`asyncio.create_subprocess_exec`), com caminho absoluto do binário, ambiente allowlistado, home/results exclusivos (`0700`) removidos ao final do turno. A sandbox externa também impede que comandos derivados leiam `hmac.key`, `action.key`, `mcp.key`, banco SQLite ou configurações fora do trabalho.
 - **Histórico controlado pelo backend**: o histórico recente e as solicitações anteriores pendentes (`earlier_history`) vêm do SQLite exclusivo do atendimento, vinculado a uma única instância. Na tabela `transcript`, o backend compara o `chat_jid` com a coluna `chat`. A tabela não tem coluna `instance_id`. Antes de confirmar o vínculo de uma base legada, revise manualmente a procedência da base e dos contatos. Registros sem ID e transcrições não permitem atribuição automática a uma instância.
 - **Persistência antes do envio e idempotência**: o ID estável do trabalho (`job_id = "wuzapi-" + event_key`) e o resultado validado (`answer`) são gravados no SQLite antes de iniciar qualquer chamada ao MCP. Todas as operações com efeito de mensagem ou reação (`text`, `buttons`, `carousel` e `react`) persistem chave estável (`AVBOT...`), digest em `action_payload`, vínculo em `event_outgoing` e estado `attempting` → `accepted` / `uncertain` em `outgoing`, impedindo replay cego após timeout, falha ou reinício.
-- **Troca explícita de provedor**: não altere para `antigravity` em operação real. Mudanças de engine exigem fila drenada/reconciliada; somente Codex com canários aprovados pode executar trabalho.
+- **Troca explícita de provedor**. Para trocar o executor, drene ou reconcilie a fila. O despacho real exige Codex com canários aprovados.
 
 ## Contratos dos CLIs
 
@@ -53,16 +53,22 @@ Contrato de execução esperado. Valide as flags e os canários da versão insta
 - Lê exclusivamente o arquivo final `-o resultado.json` no diretório privado da execução. A política `wuzapi-bridge` aplicada aos comandos do modelo nega `CODEX_HOME`, a raiz do host e qualquer rede, exceto escrita na pasta isolada de resultados.
 - Para fotos prontas (`media_status="image_ready"`), valida e copia o JPEG do trabalho para o diretório temporário da execução (`0400`) e passa `--image /diretorio-privado/work/input.jpg`.
 
+### Claude Code CLI (`engine="claude"`, bloqueado em execução real)
+
+O adaptador envia o prompt exclusivamente por `stdin`. Usa `--print --bare --tools "" --no-session-persistence --output-format json --json-schema <schema JSON>` e aceita `--model` opcional. `--bare` suprime personalizações e descoberta de MCP, e o argumento vazio de `--tools` desabilita as ferramentas internas. O parser exige um resultado de sucesso com `structured_output`, valida o schema fechado e aplica as mesmas restrições de ações e destinatário. Fotos ficam indisponíveis neste modo.
+
+O modo bare exige autenticação por chave de API do Claude Console (`ANTHROPIC_API_KEY` ou `apiKeyHelper`) e pode gerar cobranças por uso da API. O backend não carrega essa chave. A execução real permanece bloqueada até que haja autenticação isolada e verificação própria do executor no destino. O canário do Codex não libera o Claude. Para simulação, `claude_bin` aceita um caminho absoluto e tem precedência sobre `cli_bin`.
+
 ### Google Antigravity CLI (`engine="antigravity"`, bloqueado em execução real)
 
 Contrato exercitado com runner simulado:
 
 ```bash
-/usr/local/bin/agy --input-format stream-json --output-format stream-json --json-schema /diretorio-privado/schema.json --print-timeout 90s --sandbox
+/usr/local/bin/agy -p --input-format stream-json --output-format stream-json --json-schema /diretorio-privado/schema.json --print-timeout 90s --sandbox
 ```
 
 - Entrada enviada em linha única JSONL no `stdin`: `{"event":"user","message":{"content":"..."}}`, fechando `stdin` em seguida. Modelo opcional via `--model <model>`. `--sandbox` é sempre obrigatório (`antigravity_sandbox=false` é rejeitado).
-- Esse contrato só é exercitado por testes com runner simulado. A rota de execução real retorna `context_isolation_unverified` até que permissões de ferramentas MCP e rede sejam comprovadamente desativadas.
+- Esse contrato só é exercitado por testes com runner simulado. A rota de execução real retorna `context_isolation_unverified` até que o conjunto de ferramentas gerais, inclusive MCP, seja comprovadamente restringido e o isolamento seja verificado para o Antigravity. O modo headless exige credenciais em cache de um login interativo anterior.
 - Exige código de saída `0`, um único evento terminal `result` com `status == "SUCCESS"` e extrai `structured_output`.
 - **Limitação multimodal comprovada**: o `--help` da versão instalada do `agy` oferece `--input-format`, `--output-format`, `--json-schema`, `--print-timeout` e `--sandbox`, mas **não oferece opção comprovada de entrada de imagem** no modo headless `stream-json`. Por isso, `antigravity_multimodal_enabled` deve permanecer `false`; ativar `antigravity_multimodal_enabled=true` falha fechado na configuração e no runner (`multimodal_unsupported`), impedindo execução sem a imagem. No modo Antigravity, fotos `image_ready` são sempre marcadas como `media_status="media_unavailable"` para que o atendimento peça descrição em texto ou áudio curto.
 

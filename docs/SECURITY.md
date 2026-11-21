@@ -98,14 +98,15 @@ pode acessar o estado e as credenciais que ela controla.
 Armazene backups de sessões e credenciais em local privado, com cópia
 protegida fora da VPS.
 
-## Isolamento dos executores Codex CLI e Antigravity CLI no atendimento
+## Isolamento dos executores CLI no atendimento
 
-- O backend de atendimento invoca `codex` ou `agy` por caminho absoluto e lista de argumentos (`asyncio.create_subprocess_exec`, sem shell), em diretório temporário privado por execução (`0700`) removido ao término do trabalho.
+- O backend de atendimento invoca `codex` por caminho absoluto e lista de argumentos (`asyncio.create_subprocess_exec`, sem shell), em diretório temporário privado por execução (`0700`) removido ao término do trabalho.
 - O ambiente do subprocesso CLI é construído por allowlist mínima (`PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL`, `TZ`, `NO_COLOR`, `TERM` e `CODEX_HOME` ou `XDG_*` dedicados). Variáveis e chaves do backend (`WUZAPI_*`, `MCP_*`, `ATTENDANCE_KEY_FILE`, `HMAC_*`) nunca são repassadas ao CLI, e não há ferramentas MCP herdadas.
-- Os modos de sandbox são obrigatórios: o Codex CLI executa sempre com `-a never exec -s read-only --ephemeral --ignore-user-config --skip-git-repo-check --output-schema ... -o ... -`, e o Antigravity CLI executa sempre com `--input-format stream-json --output-format stream-json --json-schema ... --print-timeout 90s --sandbox` (`antigravity_sandbox=false` é rejeitado).
+- O Codex é executado em Bubblewrap com um perfil de permissões por trabalho e canários próprios. O adaptador simulado do Antigravity exige `-p --input-format stream-json --output-format stream-json --json-schema ... --print-timeout 90s --sandbox`. O despacho real do Antigravity permanece bloqueado até que suas ferramentas gerais possam ser restringidas e verificadas.
+- O adaptador simulado do Claude Code combina `--bare` com `--tools ""` e `--no-session-persistence`. O prompt segue por `stdin` e a saída passa pelo schema fechado e pelo validador de ações. O modo bare exige chave de API do Claude Console e pode gerar cobranças por uso da API. A execução real segue bloqueada até haver autenticação isolada e verificação própria. A allowlist de ambiente nunca herda `ANTHROPIC_API_KEY`.
 - **Limitações reais de sandbox e gate `context_isolation_verified`**:
   - O modo `-s read-only` do Codex impede escritas por comandos do modelo, mas **não bloqueia, isoladamente, leituras de arquivos no sistema de arquivos que sejam legíveis pelo mesmo usuário Linux do subprocesso**.
-  - `probe_cli` valida a presença de `--sandbox` e demais flags no `--help`, mas retorna `context_isolation_verified=False`, pois a existência da flag na ajuda não comprova que a sandbox do host impede leituras de segredos da conta de serviço.
+  - `probe_cli` verifica as flags de cada CLI no `--help` e sempre retorna `context_isolation_verified=False`. O canário de isolamento do Codex vale somente para esse executor.
   - Por isso, `context_isolation_verified` é `false` por padrão, validado estritamente com `type(value) is bool` (rejeitando `"false"`, `1`, `null`), e o despacho permanece bloqueado até que o isolamento operacional de segredos do backend seja comprovado no destino (com separação de permissões/usuário/namespace no SO testada contra canário sintético).
 - **Limitação multimodal do Antigravity CLI**: como `agy --help` não possui flag comprovada de entrada de imagem no modo headless `stream-json`, `antigravity_multimodal_enabled=true` falha fechado e imagens no Antigravity são tratadas como `media_unavailable`.
 - **Vínculo de `actions_ref`, idempotência de `react` e validação de URLs**:

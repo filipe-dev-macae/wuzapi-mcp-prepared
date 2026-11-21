@@ -22,12 +22,15 @@ from attendance_core.cli_runner import (
     build_antigravity_command,
     build_cli_env,
     build_codex_command,
+    build_outer_sandbox_command,
+    parse_claude_output,
     probe_cli,
     redact_log_text,
+    resolve_cli_binary,
     run_cli_turn,
     verify_codex_isolation,
 )
-from attendance_core.result import load_staged_actions, stage_actions, validate_actions, write_cli_output_schema
+from attendance_core.result import CLI_OUTPUT_SCHEMA, load_staged_actions, stage_actions, validate_actions, write_cli_output_schema
 
 
 def _write_secret(path: Path, content: str) -> Path:
@@ -218,8 +221,9 @@ async def test_provider_selection_commands_and_models(cli_env):
     assert res_agy["ok"] is True
     assert json.loads(res_agy["answer"])["actions"][0]["body"]["Body"] == "Resposta via Antigravity"
     agy_cmd, agy_stdin, agy_cwd, _, _ = invocations[1]
-    assert agy_cmd[:5] == [
+    assert agy_cmd[:6] == [
         "/usr/local/bin/agy",
+        "-p",
         "--input-format",
         "stream-json",
         "--output-format",
@@ -1580,3 +1584,127 @@ async def test_executor_failure_logs_only_classification(cli_env, caplog):
     assert "PII@example.invalid" not in caplog.text
     assert "unknown-token" not in caplog.text
     assert "synthetic-job" not in caplog.text
+
+
+def _claude_result(**fields):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, **fields}).encode()
+
+
+async def test_claude_command_keeps_prompt_on_stdin(cli_env, monkeypatch):
+    _update_config(cli_env.config_path, engine="claude", claude_bin="/opt/cli/claude", model="test-model")
+    config = settings(cli_env.config_path)
+    prompt = "Mensagem sintética reservada"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-key")
+    monkeypatch.setenv("WUZAPI_TOKEN", "synthetic-token")
+    body = dict.fromkeys(CLI_OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["body"]["properties"])
+    body["Body"] = "Resposta sintética"
+
+    async def fake_runner(cmd, *, stdin_bytes, cwd, env, timeout):
+        assert cmd[:9] == [
+            "/opt/cli/claude", "--print", "--bare", "--tools", "",
+            "--no-session-persistence", "--output-format", "json", "--json-schema",
+        ]
+        assert json.loads(cmd[9]) == CLI_OUTPUT_SCHEMA
+        assert cmd[10:] == ["--model=test-model"]
+        assert all(prompt not in arg for arg in cmd)
+        assert stdin_bytes == prompt.encode()
+        assert {"ANTHROPIC_API_KEY", "WUZAPI_TOKEN"}.isdisjoint(env)
+        assert Path(env["HOME"]).parent.parent == cwd.parent
+        output = {"actions": [{"operation": "text", "body": body}], "actions_ref": None}
+        return 0, _claude_result(structured_output=output), b""
+
+    result = await run_cli_turn(
+        config, job_id="synthetic-claude", prompt=prompt, data_dir=cli_env.data_dir, runner=fake_runner,
+    )
+    assert result["ok"]
+    assert json.loads(result["answer"]) == {
+        "actions": [{"operation": "text", "body": {"Body": "Resposta sintética"}}],
+    }
+
+
+@pytest.mark.parametrize(
+    "stdout,returncode,stderr,expected",
+    [
+        (b"", 0, "", "missing_output"),
+        (_claude_result(result="Declined"), 0, "", "missing_output"),
+        (_claude_result(structured_output=None), 0, "", "missing_output"),
+        (_claude_result(structured_output={"actions": [], "actions_ref": None, "recipient": None}),
+         0, "", "invalid_output"),
+        (_claude_result(structured_output={"actions": [], "actions_ref": "a" * 32}), 0, "", "invalid_output"),
+        (_claude_result(structured_output='{"actions":[]}'), 0, "", "invalid_output"),
+        (b"[]", 0, "", "invalid_output"),
+        (b"{", 0, "", "invalid_output"),
+        (_claude_result(is_error=True, structured_output={"actions": [], "actions_ref": None}),
+         0, "", "provider_error"),
+        (_claude_result(is_error=True, result="Set ANTHROPIC_API_KEY"), 1, "", "auth_error"),
+        (b"", 1, "HTTP 429 rate limit", "quota_exceeded"),
+        (b"", -15, "", "interrupted"),
+    ],
+)
+def test_claude_output_failures(stdout, returncode, stderr, expected):
+    assert parse_claude_output(stdout, returncode=returncode, stderr_text=stderr) == {
+        "ok": False, "answer": None, "error": expected,
+    }
+
+
+CLAUDE_PROBE_FLAGS = ("--print", "--bare", "--tools", "--no-session-persistence", "--output-format", "--json-schema")
+
+
+@pytest.mark.parametrize("missing_flag", [None, *CLAUDE_PROBE_FLAGS])
+async def test_probe_claude_requires_exact_flags(missing_flag):
+    async def fake_runner(cmd, *, stdin_bytes, cwd, env, timeout):
+        assert cmd[0] == "/usr/local/bin/claude"
+        assert not stdin_bytes and "ANTHROPIC_API_KEY" not in env
+        if cmd[1:] == ["--version"]:
+            return 0, b"synthetic version", b""
+        assert cmd[1:] == ["--help"]
+        help_text = " ".join(flag if flag != missing_flag else f"{flag}-example" for flag in CLAUDE_PROBE_FLAGS)
+        return 0, help_text.encode(), b""
+
+    if missing_flag:
+        with pytest.raises(RuntimeError, match=missing_flag):
+            await probe_cli("claude", runner=fake_runner)
+    else:
+        info = await probe_cli("claude", runner=fake_runner)
+        assert not info["sandbox_flag"] and not info["multimodal_flag"] and not info["context_isolation_verified"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("engine", []), ("engine", "Claude"), ("claude_bin", "claude"), ("claude_bin", False),
+    ("cli_bin", 0), ("context_isolation_verified", "true"), ("dispatch_enabled", 1),
+])
+def test_claude_config_rejects_invalid_fields(cli_env, field, value):
+    config = {"engine": "claude", field: value}
+    _update_config(cli_env.config_path, **config)
+    with pytest.raises(ValueError):
+        settings(cli_env.config_path)
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+async def test_other_engines_cannot_use_codex_isolation_gate(engine, tmp_path, monkeypatch):
+    async def unexpected_execution(*args, **kwargs):
+        pytest.fail("A CLI real foi chamada")
+
+    monkeypatch.setattr("attendance_core.cli_runner.default_subprocess_runner", unexpected_execution)
+    monkeypatch.setattr("attendance_core.cli_runner.verify_codex_isolation", unexpected_execution)
+    data_dir = tmp_path / "data"
+    config = {"engine": engine, "dispatch_enabled": True, "context_isolation_verified": True}
+    kwargs = {"job_id": "synthetic", "prompt": "Teste sintético", "data_dir": data_dir}
+    assert (await run_cli_turn(config, **kwargs))["error"] == "context_isolation_unverified"
+    config["context_isolation_verified"] = False
+    assert (await run_cli_turn(config, runner=unexpected_execution, **kwargs))["error"] == "context_isolation_unverified"
+    assert not data_dir.exists()
+    if engine == "claude":
+        assert resolve_cli_binary(config) == "/usr/local/bin/claude"
+
+
+def test_antigravity_schema_path_is_translated_into_job(tmp_path, monkeypatch):
+    monkeypatch.setattr("attendance_core.cli_runner.shutil.which", lambda _: "/usr/bin/bwrap")
+    schema = write_cli_output_schema(tmp_path / "schema.json")
+    command = build_antigravity_command("/usr/local/bin/agy", schema)
+    wrapped = build_outer_sandbox_command(
+        command, cwd=tmp_path, env={}, sandbox_root=tmp_path,
+        package_root=Path(result_mod.__file__).parent, runtime_root=None,
+    )
+    assert wrapped[wrapped.index("--json-schema") + 1] == "/job/schema.json"
+    assert str(schema) not in wrapped
