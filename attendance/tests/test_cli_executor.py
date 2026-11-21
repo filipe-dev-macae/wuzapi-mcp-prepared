@@ -99,7 +99,7 @@ def cli_env(tmp_path):
         "listen_port": 8090,
         "bind_host": "127.0.0.1",
         "reply_mode": "actions",
-        "require_link_preview": True,
+        "require_link_preview": False,
         "instruction_file": str(policy),
         "hmac_key_file": str(hmac_key),
         "action_key_file": str(action_key),
@@ -837,35 +837,26 @@ async def test_media_image_codex_and_antigravity_fallback_hours_and_handoff(cli_
         allowed_url_hosts=["portfolio.example.invalid"],
     )
 
+    card_image = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+
     async def gallery_runner(cmd, *, stdin_bytes, cwd, env, timeout):
-        out = json.dumps(
-            {
-                "type": "result",
-                "status": "SUCCESS",
-                "structured_output": {
-                    "actions": [
-                        {
-                            "operation": "carousel",
-                            "body": {
-                                "Body": "Estudos conceituais do Estúdio Exemplo.",
-                                "Cards": [
-                                    {
-                                        "Body": "Aura — estudo conceitual.",
-                                        "Image": "https://portfolio.example.invalid/assets/aura.webp",
-                                        "Buttons": [{"type": "cta_url", "title": "Ver no site", "url": "https://portfolio.example.invalid/#trabalhos"}],
-                                    },
-                                    {
-                                        "Body": "Solar — estudo conceitual.",
-                                        "Image": "https://portfolio.example.invalid/assets/solar.webp",
-                                        "Buttons": [{"type": "cta_url", "title": "Ver no site", "url": "https://portfolio.example.invalid/#trabalhos"}],
-                                    },
-                                ],
-                            },
-                        }
-                    ]
-                },
-            }
-        ).encode()
+        button = {"type": "cta_url", "title": "Ver no site", "url": "https://portfolio.example.invalid/#trabalhos"}
+        cards = [
+            {"Body": f"{name} — estudo conceitual.", "Image": card_image, "Buttons": [button]}
+            for name in ("Aura", "Solar")
+        ]
+        ident = stage_actions(
+            {"actions": [{"operation": "carousel", "body": {
+                "Body": "Estudos conceituais do Estúdio Exemplo.", "Cards": cards,
+            }}]},
+            env["ATTENDANCE_RESULTS_DIR"],
+            job_id=env["ATTENDANCE_JOB_ID"],
+        )
+        out = json.dumps({
+            "type": "result",
+            "status": "SUCCESS",
+            "structured_output": {"actions_ref": ident},
+        }).encode()
         return 0, out, b""
 
     bridge.cli_runner = gallery_runner
@@ -878,7 +869,7 @@ async def test_media_image_codex_and_antigravity_fallback_hours_and_handoff(cli_
     await bridge.step(cli_env.now + 7)
     carousels = [c for c in mcp_calls if c["path_template"] == "/chat/send/carousel"]
     assert len(carousels) == 1
-    assert carousels[0]["body"]["Cards"][0]["Image"] == "https://portfolio.example.invalid/assets/aura.webp"
+    assert carousels[0]["body"]["Cards"][0]["Image"] == card_image
 
     # 3. Handoff: when manager is enabled, sends summary to manager first and then confirmation to customer
     _update_config(cli_env.config_path, allow_manager=True)
@@ -1573,3 +1564,19 @@ async def test_finding_8_webhook_enforces_single_8mib_max_body(cli_env):
         )
     assert resp.status_code == 413
     assert resp.json() == {"error": "too large"}
+
+
+async def test_executor_failure_logs_only_classification(cli_env, caplog):
+    async def runner(*args, **kwargs):
+        return 1, b"synthetic stdout PII@example.invalid", b"synthetic stderr unknown-token"
+
+    config = settings(cli_env.config_path)
+    result = await run_cli_turn(
+        config, prompt="synthetic prompt", data_dir=cli_env.data_dir, job_id="synthetic-job",
+        runner=runner,
+    )
+    assert result["ok"] is False
+    assert "Codex CLI failed" in caplog.text
+    assert "PII@example.invalid" not in caplog.text
+    assert "unknown-token" not in caplog.text
+    assert "synthetic-job" not in caplog.text

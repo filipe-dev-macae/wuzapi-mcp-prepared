@@ -1,6 +1,5 @@
 """Attendance adapter with a SQLite queue, local CLI executor, and scoped MCP client."""
 import asyncio
-import base64
 from contextlib import asynccontextmanager, suppress
 import hashlib
 import hmac
@@ -19,7 +18,8 @@ from starlette.requests import ClientDisconnect
 import uvicorn
 
 from .attendance_media import capture, cleanup, prepare
-from .bridge import Bridge, MAX_BODY, normalize, private_text, settings
+from .bridge import Bridge, MAX_BODY, bearer_matches, normalize, private_text, settings
+from .instance_db import preflight
 from .local_carousel import demo_visual_catalog_request, resolve_local_carousel_actions
 from .result import extract_text_urls, load_staged_actions, validate_actions
 
@@ -41,14 +41,6 @@ def invalid_constant(_):
     raise ValueError("invalid JSON constant")
 
 
-def bearer_matches(request, key):
-    values = request.headers.getlist("authorization")
-    return len(values) == 1 and hmac.compare_digest(
-        values[0].encode("latin-1"), b"Bearer " + key.encode()
-    )
-
-
-
 def verify_dispatch_gate(config):
     if type(config.get("dispatch_enabled")) is not bool:
         raise ValueError("dispatch_enabled must be boolean")
@@ -61,7 +53,9 @@ def verify_dispatch_gate(config):
 
 class Attendance(Bridge):
     def __init__(self, config_path, database, transport=None, cli_runner=None):
-        super().__init__(config_path, database, transport, cli_runner=cli_runner)
+        self.instance_id = settings(Path(config_path))["instance_ids"][0]
+        preflight(database, self.instance_id)
+        super().__init__(config_path, database, transport, cli_runner=cli_runner, recover_interrupted=False)
         self.lock = asyncio.Lock()
         self.media_dir = Path(database).parent / "media-inbox"
         self.results_dir = Path(database).parent / "results"
@@ -75,13 +69,20 @@ class Attendance(Bridge):
             db.execute("CREATE TABLE IF NOT EXISTS action_payload(id TEXT PRIMARY KEY, digest TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS action_controls(id TEXT PRIMARY KEY, state TEXT NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS transcript(id TEXT PRIMARY KEY, chat TEXT NOT NULL, direction TEXT NOT NULL, content TEXT NOT NULL, created REAL NOT NULL)")
+            self.recover_interrupted(db)
+
+    def config(self):
+        config = settings(self.config_path)
+        if config["instance_ids"] != [self.instance_id]:
+            raise ActionForbidden("configured instance changed")
+        return config
 
     def _candidate_outgoing_ids(self, payload):
         event_id = payload.get("message_id", "")
         chat = payload.get("chat_jid", "")
         chats = {chat}
         with suppress(Exception):
-            cfg = settings(self.config_path)
+            cfg = self.config()
             mgr = cfg.get("manager_jid", "")
             if mgr:
                 chats.add(mgr)
@@ -123,7 +124,7 @@ class Attendance(Bridge):
         return any(state != "accepted" for state in self._outgoing_states_for_event(payload))
 
     def receive(self, raw, content_type, now):
-        config = settings(self.config_path)
+        config = self.config()
         if content_type == "application/x-www-form-urlencoded":
             form = parse_qs(raw.decode(), strict_parsing=True)
             value = json.loads(form["jsonData"][0])
@@ -287,7 +288,7 @@ class Attendance(Bridge):
 
     async def on_finished(self, payload, answer=None):
         try:
-            config = settings(self.config_path)
+            config = self.config()
             if config.get("reply_mode") == "actions" and answer is not None:
                 value = json.loads(answer)
                 if isinstance(value, dict) and set(value) == {"actions_ref"}:
@@ -355,36 +356,11 @@ class Attendance(Bridge):
             raise RuntimeError("MCP unavailable")
         return await self.mcp.call_tool("api_call", arguments)
 
-    async def download_media(self, kind, body):
-        config = settings(self.config_path)
-        path = "/chat/downloadaudio" if kind == "audioMessage" else "/chat/downloadimage"
-        result = await self.call_mcp(
-            {
-                "method": "POST",
-                "path_template": path,
-                "instance_id": config["instance_ids"][0],
-                "body": body,
-                "confirmed": True,
-            }
-        )
-        if result.is_error:
-            raise ValueError("download unavailable")
-        value = result.data
-        for _ in range(4):
-            if isinstance(value, str):
-                value = json.loads(value)
-            elif isinstance(value, dict) and "Data" in value:
-                break
-            elif isinstance(value, dict) and "data" in value:
-                value = value["data"]
-            else:
-                raise ValueError("invalid download response")
-        encoded = value["Data"].split(",", 1)[1]
-        if len(encoded) > 16 * 1024 * 1024:
-            raise ValueError("media too large")
-        return base64.b64decode(encoded, validate=True)
+    async def download_media(self, _kind, _body):
+        raise ActionForbidden("remote media download unavailable")
 
     async def prepare_media(self, now):
+        self.config()
         cleanup(self.media_dir)
         with self.db() as db:
             rows = db.execute("SELECT id,payload FROM events WHERE state='pending' ORDER BY created").fetchall()
@@ -407,6 +383,7 @@ class Attendance(Bridge):
 
     async def step(self, now=None):
         now = time.time() if now is None else now
+        self.config()
         # Delay only the relevant chat. Other chats stay eligible.
         with self.db() as db:
             for row in db.execute("SELECT id,payload,state FROM events WHERE state IN ('pending','human_paused')").fetchall():
@@ -428,13 +405,13 @@ class Attendance(Bridge):
         if not isinstance(chat, str) or not isinstance(op, str) or not isinstance(body, dict):
             raise ValueError("invalid action request")
         body = dict(body)
-        config = settings(self.config_path)
+        config = self.config()
         requested_chat = chat
         chat = config.get("chat_aliases", {}).get(chat, chat)
         if not re.fullmatch(r"[0-9]+@(s\.whatsapp\.net|lid)", chat):
             raise ValueError("private chat required")
         if not config["dispatch_enabled"] or not config["policy_approved"] or (
-            external and not config["context_isolation_verified"]
+            not config["context_isolation_verified"]
         ):
             raise ActionForbidden("attendance disabled")
         is_manager = chat in {
@@ -505,30 +482,30 @@ class Attendance(Bridge):
                 {"actions": [{"operation": op, "body": validation_body}]},
                 allowed_url_hosts=config.get("allowed_url_hosts", []),
             )
-        if op == "text" and extract_text_urls(body["Body"]):
-            if config.get("require_link_preview", False):
-                body["LinkPreview"] = True
-        if external:
-            # The upstream fetcher owns DNS and redirect handling. HTTP callers cannot request fetches.
-            if op == "text":
-                if body.get("LinkPreview") is True:
-                    raise ActionForbidden("remote preview unavailable over HTTP")
+        if op == "text":
+            if body.get("LinkPreview", False) or (
+                config.get("require_link_preview", False) and extract_text_urls(body["Body"])
+            ):
+                raise ActionForbidden("remote preview unavailable")
+            if external:
                 body["LinkPreview"] = False
-            images = [body.get("Image")] if op == "buttons" else [
-                card["Image"] for card in body.get("Cards", [])
-            ]
-            if any(image is not None and not image.startswith("data:") for image in images):
-                raise ActionForbidden("remote media unavailable over HTTP")
+        images = [body.get("Image")] if op == "buttons" else [
+            card["Image"] for card in body.get("Cards", [])
+        ]
+        if any(image is not None and not image.startswith("data:") for image in images):
+            raise ActionForbidden("remote media unavailable")
         async with self.send_locks.setdefault(chat, asyncio.Lock()):
             with self.db() as db:
                 latest = db.execute("SELECT latest FROM activity WHERE chat=?", (source_chat,)).fetchone()
-                if not latest or not latest["latest"] or json.loads(latest["latest"])["message_id"] != event_id:
+                current = json.loads(latest["latest"]) if latest and latest["latest"] else {}
+                if current.get("message_id") != event_id or current.get("instance_id") != config["instance_ids"][0]:
                     return {"status": "stale_event"}
                 if not db.execute(
                     """SELECT 1 FROM events WHERE state IN ('submitted','running')
                        AND json_extract(payload, '$.chat_jid') = ?
-                       AND json_extract(payload, '$.message_id') = ? LIMIT 1""",
-                    (source_chat, event_id),
+                       AND json_extract(payload, '$.message_id') = ?
+                       AND json_extract(payload, '$.instance_id') = ? LIMIT 1""",
+                    (source_chat, event_id, config["instance_ids"][0]),
                 ).fetchone():
                     return {"status": "inactive_event"}
             ctx = self.context(source_chat, time.time())
@@ -620,7 +597,7 @@ class Attendance(Bridge):
 def app_for(bridge):
     async def webhook(request):
         try:
-            config = settings(bridge.config_path)
+            config = bridge.config()
             raw = bytearray()
             async for chunk in request.stream():
                 if len(raw) + len(chunk) > MAX_BODY:
@@ -636,12 +613,14 @@ def app_for(bridge):
             async with bridge.lock:
                 accepted = bridge.receive(raw, request.headers.get("content-type", "").split(";")[0], time.time())
             return JSONResponse({"status": "accepted" if accepted else "ignored"})
+        except (OSError, ActionForbidden):
+            return JSONResponse({"error": "configuration"}, 503)
         except (ValueError, KeyError, TypeError, AttributeError):
             return JSONResponse({"error": "invalid event"}, 400)
 
     async def action(request):
         try:
-            config = settings(bridge.config_path)
+            config = bridge.config()
             key = private_text(Path(config["action_key_file"]))
             if len(key) < 32:
                 raise ValueError("invalid action key")
@@ -670,9 +649,12 @@ def app_for(bridge):
             return JSONResponse({"status": "uncertain"}, 502)
 
     async def media(request):
-        config = settings(bridge.config_path)
-        key = private_text(Path(config["action_key_file"]))
-        if len(key) < 32 or not bearer_matches(request, key):
+        try:
+            config = bridge.config()
+            key = private_text(Path(config["action_key_file"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return JSONResponse({"error": "configuration"}, 503)
+        if not bearer_matches(request, key):
             return JSONResponse({"error": "unauthorized"}, 401)
         ident = request.path_params["ident"]
         if not re.fullmatch("[a-f0-9]{64}", ident):
@@ -689,7 +671,9 @@ def app_for(bridge):
         while True:
             try:
                 if media:
-                    if settings(bridge.config_path)["dispatch_enabled"]:
+                    config = bridge.config()
+                    verify_dispatch_gate(config)
+                    if config["dispatch_enabled"]:
                         await bridge.prepare_media(time.time())
                 else:
                     await bridge.step()
@@ -699,7 +683,7 @@ def app_for(bridge):
 
     @asynccontextmanager
     async def lifespan(app):
-        config = settings(bridge.config_path)
+        config = bridge.config()
         async with Client(config["mcp_url"], auth=private_text(Path(config["mcp_key_file"])), timeout=60) as client:
             await client.call_tool("get_usage_guide", {})
             bridge.mcp = client

@@ -127,9 +127,10 @@ Depois de iniciar os serviços, use uma chave administrativa dedicada apenas
 para provisionar instâncias quando autorizado. Para clientes comuns, crie
 chaves com `--instances ID_DA_INSTANCIA` e apenas os escopos necessários,
 por exemplo `read` para consulta. Para o atendimento completo, use
-`read send write` com uma única instância: o catálogo exige `write` para presença,
-marcação de leitura, reação e download de mídia, todos via POST fora de
-`/chat/send/`.
+`read send write` com uma única instância. Presença e marcação de leitura
+exigem `write` e reações exigem `send`. Download de mídia por MCP fica
+bloqueado. Mantenha `require_link_preview: false` e valide os
+[bloqueios no destino](SECURITY.md#bloqueios-no-destino) antes de publicar.
 Confira em `list_instances` se cada chave vê somente a instância esperada.
 
 ## Instalar o atendimento opcional
@@ -218,6 +219,40 @@ sudo systemctl enable --now attendance.service
 
 Consulte os requisitos e a validação pendente em
 [atendimento](../attendance/README.md).
+
+### Vincular um SQLite legado à instância
+
+A inicialização vincula apenas um SQLite criado em um caminho novo. Um arquivo
+preexistente sem vínculo válido ou vinculado a outra instância impede o startup
+antes de alterações na base. A migração é manual.
+
+Com o serviço de atendimento parado e sem outros processos usando a base,
+revise manualmente a procedência da base, dos contatos e das mídias antes de
+usar `--confirm-instance`. Um `instance_id` explícito e divergente em
+`events` ou `activity` impede a migração. IDs ausentes ou nulos são aceitos
+após a confirmação. O comando não infere vínculo pelo histórico nem comprova
+a procedência dos registros sem ID ou das transcrições, cuja tabela não tem
+coluna `instance_id`.
+Faça um backup operacional do estado antes de prosseguir. Como conta de serviço, a partir de `/opt/exemplo-wuzapi/mcp/attendance`,
+execute:
+
+```bash
+.venv/bin/python -m attendance_core.instance_db \
+  --config /etc/exemplo-atendimento/config.json \
+  --database /var/lib/exemplo-atendimento/bridge.sqlite \
+  --confirm-instance 'ID_DA_INSTANCIA' \
+  --backup /var/lib/exemplo-atendimento/bridge-antes-do-vinculo.sqlite
+```
+
+Substitua `ID_DA_INSTANCIA` pelo valor literal do único item de `instance_ids`.
+Escolha um caminho de backup novo em um diretório privado já existente. O
+comando cria uma cópia SQLite consistente com permissões `0600`, verifica
+`PRAGMA quick_check` e só então grava o vínculo em transação. A cópia contém
+apenas o banco. Guarde também o backup operacional das mídias. Se houver
+arquivos auxiliares SQLite (`-wal`, `-shm` ou `-journal`), a inicialização e
+a migração são recusadas. Revise o estado offline e preserve esses arquivos
+durante a recuperação. Se o comando falhar,
+inspecione qualquer cópia criada e use um destino novo para uma nova tentativa.
 
 ## Serviços do usuário
 

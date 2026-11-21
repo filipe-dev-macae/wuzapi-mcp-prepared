@@ -26,6 +26,7 @@ class APIKeys(TokenVerifier):
         if not isinstance(entries, list) or not entries:
             raise ValueError("Configure ao menos uma chave MCP")
         names = set()
+        digests = set()
         for entry in entries:
             if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
                     or not isinstance(entry.get("sha256"), str)
@@ -35,9 +36,10 @@ class APIKeys(TokenVerifier):
                     or not set(entry.get("scopes", [])) <= SCOPES
                     or not isinstance(entry.get("instances"), list)
                     or not all(isinstance(i, str) for i in entry["instances"])
-                    or entry["name"] in names):
+                    or entry["name"] in names or entry["sha256"] in digests):
                 raise ValueError("Cadastro de chaves MCP inválido")
             names.add(entry["name"])
+            digests.add(entry["sha256"])
         return entries
 
     async def verify_token(self, token: str) -> AccessToken | None:

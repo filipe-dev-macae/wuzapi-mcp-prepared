@@ -21,11 +21,18 @@ host autorizado com Codex CLI e Bubblewrap, defina
 `-k codex_isolation_canaries_pass` na suíte de atendimento. O teste abre
 um listener temporário em loopback e não chama o modelo.
 
-Nesta revisão, na cópia sanitizada, o adaptador passou 69 testes. O atendimento
-passou 149 testes, com 1 teste ignorado. O canário de isolamento do host não foi
-executado. Os wheels dos dois pacotes foram construídos com isolamento de build
-e inspecionados quanto ao namespace e aos schemas empacotados. Esses resultados
-são locais; não substituem a CI hospedada nem testes no destino.
+Na validação local desta cópia preparada, a suíte do adaptador passou 75
+testes, com um aviso de depreciação; a suíte do atendimento passou 172 testes,
+com um teste ignorado. `git diff --check` passou. O teste ignorado
+(`tests/test_cli_executor.py:949` no pacote de atendimento) exige opt-in para
+o sandbox Linux real e canários em loopback.
+
+As suítes foram executadas com o Python 3.12 já disponível em
+`/workspace/wuzapi-mcp/.venv/bin/python`, usando `PYTHONPATH` apontado para
+esta cópia preparada. O `.venv` desta cópia ainda não está provisionado.
+Após adicionar o teste de colisão do preflight, os 21 testes de
+`tests/test_instance_db.py` e a suíte completa padrão do atendimento foram
+reexecutados com sucesso. Nenhum canário real de isolamento foi executado.
 
 ## Evidência histórica agregada
 
@@ -38,12 +45,10 @@ formatos não foram demonstrados.
 
 ## Validação pendente no destino
 
-Antes de liberar para VPS ou exposição pública, resolva os achados pendentes de
-autorização por efeito da operação, isolamento do atualizador, validação de
-destinos de rede e redação de logs. Em ambiente autorizado, comece sem sessão
-real e verifique build Go, catálogo, saúde autenticada, backup e restauração
-num destino vazio. Confirme Bubblewrap, canários e autenticação de modelo sob a
-conta de serviço antes de avaliar despacho via Codex. Antigravity real permanece
-bloqueado. O scanner DeepSec não foi executado. CI hospedada, build Docker,
-VPS, túnel, concorrência entre processos, failover e disponibilidade contínua
-ficam pendentes. Nenhum teste ou mensagem de WhatsApp foi enviado nesta revisão.
+Continuam pendentes a CI hospedada da nova revisão e a validação operacional
+em VPS ou host de destino, incluindo rede e egress, túnel, build Go e Docker,
+catálogo, saúde autenticada, backup e restauração, concorrência entre
+processos, failover e disponibilidade contínua. O isolamento real ainda
+precisa ser validado com Bubblewrap e canários sob a conta de serviço, junto
+com a autenticação de modelo para despacho via Codex. Antigravity real
+permanece bloqueado. O scanner DeepSec não foi executado.

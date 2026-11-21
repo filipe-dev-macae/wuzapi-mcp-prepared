@@ -30,15 +30,17 @@ Mantenha código, sessões, dados e credenciais em diretórios separados.
 | `pairing_code` | Código para vincular telefone | `write` |
 | `pairing_qr` | Imagem de QR Code | `write` |
 | `delete_instance` | Remoção completa ou preservando dispositivos | `admin` |
-| `send_text` | Texto, com preview opcional | `send` |
+| `send_text` | Texto com prévia desativada | `send` |
 | `send_buttons` | Resposta, URL, copiar, ligação e combinações | `send` |
-| `configure_webhook` | Destino e assinaturas de eventos | `write` |
+| `configure_webhook` | Configuração de destino bloqueada | `write` |
 | `api_operations` | Descobrir outros endpoints e seus parâmetros | `read` |
 | `api_schema` | Consultar schemas referenciados pelo catálogo | `read` |
 | `api_call` | Usar endpoints JSON do catálogo | Conforme operação |
 
 O catálogo empacotado serve como referência. Na instalação, gere o catálogo
 a partir das rotas **ativas** da mesma revisão usada para compilar o WuzAPI.
+O servidor disponibiliza a interseção com as rotas revisadas da versão empacotada.
+Consulte os [bloqueios de destino](docs/SECURITY.md#bloqueios-no-destino) antes da instalação.
 Há acesso genérico a envio de mídias, grupos, contatos, enquetes, listas,
 carrosséis, histórico e configurações. Esses recursos dependem das capacidades
 e dos requisitos da versão instalada; não foram todos testados em celulares.
@@ -57,14 +59,14 @@ no contexto da LLM; ferramentas de WhatsApp continuam exigindo autorização.
 
 Obtenha primeiro o `instance_id` com `list_instances`.
 
-Texto com preview:
+Texto com link:
 
 ```json
 {
   "instance_id": "ID_DA_INSTANCIA",
   "phone": "12025550103",
   "text": "Veja esta oferta: https://example.com/oferta",
-  "link_preview": true
+  "link_preview": false
 }
 ```
 

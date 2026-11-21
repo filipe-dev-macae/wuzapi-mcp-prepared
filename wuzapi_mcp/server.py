@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 from typing import Annotated, Literal
@@ -28,10 +29,62 @@ Phone = Annotated[str, Field(pattern=r"^(?:\+?[0-9]{6,15}|[0-9]+(?::[0-9]+)?@(?:
 
 def http_url(value: str) -> str:
     parsed = urlsplit(value)
-    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
-            or parsed.password or any(c.isspace() or ord(c) < 32 for c in value)):
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.password is not None or parsed.username is not None
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)):
         raise ValueError("URL HTTP(S) absoluta, sem credenciais, é obrigatória")
     return value
+
+
+# WuzAPI resolves DNS and follows its own media and preview fetch paths.
+# Only inline media may cross this boundary.
+MEDIA_FIELDS = {
+    "/chat/send/audio": ("Audio",),
+    "/chat/send/buttons": ("Image",),
+    "/chat/send/document": ("Document",),
+    "/chat/send/image": ("Image",),
+    "/chat/send/sticker": ("Sticker", "PngThumbnail"),
+    "/chat/send/video": ("Video", "JpegThumbnail"),
+    "/group/photo": ("Image",),
+}
+INLINE_MEDIA = re.compile(r"data:[a-zA-Z0-9.+-]+/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}")
+
+
+def destination_blocked(method, path):
+    return path.startswith("/chat/download") or (
+        method != "GET" and (
+            path.startswith(("/admin/", "/session/s3/", "/session/proxy"))
+            or (path == "/webhook" and method != "DELETE")
+        )
+    )
+
+
+def fetch_policy(method, path, body):
+    if destination_blocked(method, path):
+        raise ToolError("Operação indisponível pela política de destinos do MCP")
+    # Go JSON decoding accepts case variants. Reject duplicate aliases as well.
+    fields = {key.casefold(): value for key, value in (body or {}).items()}
+    if len(fields) != len(body or {}):
+        raise ToolError("Campos duplicados no payload")
+    if path == "/chat/send/text" and fields.get("linkpreview", False) is not False:
+        raise ToolError("Prévia de link indisponível pela política de destinos do MCP")
+
+    def inline(value):
+        if not isinstance(value, str) or not INLINE_MEDIA.fullmatch(value):
+            raise ToolError("A operação exige mídia inline em data URL base64")
+
+    for field in MEDIA_FIELDS.get(path, ()):
+        if field.lower() in fields:
+            inline(fields[field.lower()])
+    if path == "/chat/send/carousel":
+        cards = fields.get("cards")
+        if not isinstance(cards, list) or not cards:
+            raise ToolError("Cards inválidos")
+        for card in cards:
+            images = [value for key, value in card.items() if key.casefold() == "image"] if isinstance(card, dict) else []
+            if len(images) != 1:
+                raise ToolError("Card exige uma imagem inline")
+            inline(images[0])
 
 
 class Button(BaseModel):
@@ -56,7 +109,10 @@ class Button(BaseModel):
 
 
 def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None) -> FastMCP:
-    operations = operations if operations is not None else load_operations()
+    reviewed = {(op["method"], op["path"]): op for op in load_operations()}
+    operations = reviewed.values() if operations is None else [
+        op for op in operations if (op["method"], op["path"]) in reviewed
+    ]
     schemas = schemas if schemas is not None else json.loads(Path(__file__).with_name("operations.json").read_text()).get("schemas", {})
     skill = Skill.from_package("wuzapi_mcp", "skills/wuzapi-mcp")
     mcp = FastMCP(
@@ -78,9 +134,10 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
         return current
 
     async def instance_request(scope, instance_id, method, path, body=None, query=None):
-        access = await authorize(scope, instance_id)
+        await authorize(scope, instance_id)
+        fetch_policy(method, path, body)
         result = await backend.instance_request(instance_id, method, path, body, query)
-        log.info("client=%s method=%s path=%s instance=%s", access.client_id, method, path, instance_id)
+        log.info("Operação de instância concluída")
         return result
 
     async def send(instance_id, path, payload, message_id):
@@ -88,7 +145,8 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
         try:
             return await instance_request("send", instance_id, "POST", path, payload)
         except ToolError as exc:
-            raise ToolError(f"{exc} ID da tentativa: {payload['Id']}. Não reenvie sem verificar o resultado.") from None
+            attempt = f" ID gerado para a tentativa: {payload['Id']}." if message_id is None else ""
+            raise ToolError(f"{exc}.{attempt} Não reenvie sem verificar o resultado.") from None
 
     @mcp.custom_route("/healthz", methods=["GET"])
     async def healthz(request):
@@ -189,7 +247,7 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
                         text: Annotated[str, Field(min_length=1, max_length=65536)],
                         link_preview: bool = False,
                         message_id: Annotated[str | None, Field(max_length=128, pattern=r"^[!-~]+$")] = None) -> dict:
-        """Envia texto autorizado. link_preview=true gera título, descrição e imagem do link.
+        """Envia texto autorizado. link_preview deve ser false pela política de destinos.
 
         Consulte get_usage_guide antes da primeira operação nesta sessão.
         Aceita telefone com DDI, JID ou grupo. Não repita automaticamente após timeout.
@@ -209,25 +267,22 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
 
         Consulte get_usage_guide; use o link no botão sem repeti-lo no texto por padrão.
         title tem até 20 caracteres. URL exige url; ligação exige phone_number;
-        copiar exige copy_code. image aceita URL HTTP(S) ou data URL JPEG/PNG.
+        copiar exige copy_code. image aceita mídia inline em data URL base64.
         original foi validado no teste real; outros envelopes e voice_call são experimentais.
         Limites locais não garantem exibição pelo WhatsApp. Exige autorização de envio.
         """
         payload = {"Phone": phone, "Body": text, "Buttons": [b.model_dump(exclude_none=True) for b in buttons],
                    "Footer": footer, "Envelope": envelope}
         if image:
-            if not image.startswith(("data:image/jpeg;base64,", "data:image/png;base64,")):
-                http_url(image)
             payload["Image"] = image
         return await send(instance_id, "/chat/send/buttons", payload, message_id)
 
     @mcp.tool()
     async def configure_webhook(instance_id: Identifier, url: str,
                                 events: list[str] | None = None) -> dict:
-        """Configura webhook de eventos. O destino precisa ser alcançável pelo WuzAPI."""
-        http_url(url)
-        return await instance_request("write", instance_id, "POST", "/webhook",
-                                      {"webhookURL": url, "events": events or ["Message", "ReadReceipt"]})
+        """Configuração de destinos de webhook está bloqueada no MCP."""
+        await authorize("write", instance_id)
+        raise ToolError("Configuração de webhook indisponível pela política de destinos do MCP")
 
     @mcp.tool(annotations={"readOnlyHint": True})
     async def api_operations(search: str = "", offset: Annotated[int, Field(ge=0)] = 0,
@@ -239,7 +294,9 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
         """
         access = await authorize("read")
         matches = [op for op in operations if search.lower() in json.dumps(op, ensure_ascii=False).lower()
-                   and (not op["path"].startswith("/admin/") or "admin" in access.scopes)]
+                   and not destination_blocked(op["method"], op["path"])
+                   and (not op["path"].startswith("/admin/")
+                        or ("admin" in access.scopes and "*" in access.claims["instances"]))]
         return {"total": len(matches), "operations": matches[offset:offset + limit]}
 
     @mcp.tool(annotations={"destructiveHint": True})
@@ -261,24 +318,28 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
             raise ToolError("Endpoint multipart não suportado; use /chat/send/audio com JSON")
         if method != "GET" and not confirmed:
             raise ToolError("Alteração exige autorização explícita e confirmed=true")
-        if any(k.lower() in {"token", "authorization", "admintoken", "api_key"} for k in (query or {})):
-            raise ToolError("Credenciais não podem ser fornecidas na query")
+        policy = reviewed[method, path_template]
+        query_fields = {p["name"] for p in policy.get("parameters", []) if p["in"] == "query"}
+        if set(query or {}) - query_fields or (method == "GET" and body is not None):
+            raise ToolError("Parâmetro não permitido para a operação")
+        expected_params = set(re.findall(r"\{([^{}]+)\}", path_template))
+        if set(path_params or {}) != expected_params:
+            raise ToolError("Parâmetros de caminho inválidos")
         path = path_template
         for key, value in (path_params or {}).items():
             path = path.replace("{" + key + "}", segment(value))
-        if "{" in path or "}" in path:
-            raise ToolError("Preencha os parâmetros do caminho")
-        if path.startswith("/admin/"):
+        if path_template.startswith("/admin/"):
             await authorize("admin")
-            if path == "/admin/users" and method == "POST":
-                body = {**(body or {}), "token": secrets.token_urlsafe(32)}
-            return redact(await backend.request(method, path, body=body, query=query),
-                          (backend.admin_token, (body or {}).get("token")))
+            fetch_policy(method, path, body)
+            return redact(await backend.request(method, path, query=query), (backend.admin_token,))
         if path == "/health":
             return await health()
         if not instance_id:
             raise ToolError("instance_id é obrigatório")
-        scope = "send" if path.startswith("/chat/send/") else ("read" if method == "GET" else "write")
+        if path == "/chat/send/text" and not any(key.casefold() == "linkpreview" for key in (body or {})):
+            body = {**(body or {}), "LinkPreview": False}
+        sends = path.startswith("/chat/send/") or path in {"/chat/react", "/status/set/text", "/chat/poll/vote"}
+        scope = "send" if sends else ("read" if method == "GET" else "write")
         return await instance_request(scope, instance_id, method, path, body, query)
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -295,6 +356,10 @@ def create_server(backend: Backend, keys: APIKeys, operations=None, schemas=None
 def main():
     load_dotenv(os.environ.get("WUZAPI_MCP_ENV_FILE", ".env"), override=False)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # HTTP client INFO records include complete URLs and query strings.
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").disabled = True
     backend = Backend(os.environ.get("WUZAPI_BASE_URL", "http://127.0.0.1:8081"),
                       private_text(Path(os.environ["WUZAPI_ADMIN_TOKEN_FILE"])))
     keys = APIKeys(Path(os.environ["MCP_CLIENTS_FILE"]),

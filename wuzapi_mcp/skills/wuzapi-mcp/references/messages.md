@@ -13,10 +13,9 @@ Substitua `ID_DA_INSTANCIA` e `TELEFONE_AUTORIZADO` por valores reais antes de c
 
 ### Texto, preview e botões
 
-Preview nativo: `send_text(instance_id=..., phone=..., text=..., link_preview=true)`.
-`send_buttons` não recebe `link_preview`. Um link no corpo com botão não garante
-preview nativo. Para card com imagem e botão, informe `image` como URL pública
-JPEG/PNG ou data URL compatível. Na chamada à ferramenta `send_buttons`:
+Use `send_text(link_preview=false)`. Para card com imagem e botão, informe
+`image` como data URL base64 JPEG/PNG compatível. O adaptador bloqueia o
+fetch de mídia remota e prévias. Na chamada à ferramenta `send_buttons`:
 
 ```json
 {
@@ -89,7 +88,7 @@ pedido, sem trocar o formato para conseguir um retorno de sucesso.
 4. **Verifique a imagem de cada produto.** `og:image` costuma apontar a imagem;
    uma URL terminada em `.jpg` pode entregar bytes WebP. Confira o conteúdo,
    não só a extensão. Se necessário, use conversor autorizado disponível para
-   produzir JPEG/PNG e forneça imagem pública acessível ao WuzAPI ou data URL
+   produzir JPEG/PNG e forneça uma data URL
    compatível. Uma prévia depende dos metadados públicos do link
    e converteu WebP em JPEG; isso não garante que todo link permita o mesmo.
 5. **Trate bloqueios antes de enviar.** Se não tiver ferramenta de fetch ou
@@ -158,10 +157,8 @@ não use essa frase se não tiver verificado que a imagem é WebP.
    Não exporte cookies/credenciais para tentar desbloquear o terminal. Se o
    navegador também bloquear, informe a limitação antes de enviar outro formato.
 4. **Prepare as imagens do lote juntas.** Baixe as fotos obtidas e confira
-   formato real e limites. Se já forem JPEG/PNG válidos e públicos, pode usar
-   a URL diretamente, sem baixar/converter por rotina. Se forem WebP ou a URL
-   depender da sessão do navegador, use ferramentas autorizadas de leitura e
-   conversão disponíveis. Converta para JPEG/PNG e gere data URL base64 no
+   formato real e limites. Use ferramentas autorizadas de leitura e conversão
+   disponíveis. Converta para JPEG/PNG quando necessário e gere data URL base64 no
    mesmo processamento, reutilizando Python/Pillow ou FFmpeg quando já instalados.
    Não instale dependências nem crie nova automação de conversão por padrão.
 5. **Escolha a estrutura pelo pedido, não pela conveniência.** Cards separados

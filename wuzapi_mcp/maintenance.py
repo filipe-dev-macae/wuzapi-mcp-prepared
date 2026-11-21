@@ -30,7 +30,7 @@ def run(*args, cwd=None, env=None, timeout=900) -> str:
     if logfile := os.environ.get("WUZAPI_COMMAND_LOG"):
         with Path(logfile).open("a") as log:
             log.write(f"\n--- {Path(args[0]).name}: exit {result.returncode} ---\n")
-            log.write(result.stdout + result.stderr)
+            log.write("stdout/stderr suprimidos\n")
     if result.returncode:
         # Commands are fixed; avoid echoing arbitrary subprocess output or credentials.
         raise RuntimeError(f"Falhou {Path(args[0]).name}, exit={result.returncode}")
@@ -269,7 +269,7 @@ def main():
                 finally:
                     start_services(root)
         except Exception as exc:
-            result = {"state": "failed", "error": str(exc), "utc": datetime.now(timezone.utc).isoformat()}
+            result = {"state": "failed", "error": type(exc).__name__, "utc": datetime.now(timezone.utc).isoformat()}
             (root / "last-update.json").write_text(json.dumps(result, indent=2))
             print(json.dumps(result))
             raise SystemExit(1) from None

@@ -9,7 +9,7 @@ from fastmcp.exceptions import ToolError
 SENSITIVE = {"token", "admintoken", "authorization", "password", "secret",
              "secretkey", "accesskey", "hmackey", "apikey", "qrcode", "proxyurl",
              "mediakey", "messagesecret", "fileenckey", "globalencryptionkey",
-             "accesstoken", "refreshtoken", "clientsecret"}
+             "accesstoken", "refreshtoken", "clientsecret", "webhookurl"}
 MAX_BODY = 32 * 1024 * 1024
 
 
@@ -92,8 +92,7 @@ class Backend:
                     except ValueError:
                         raise ToolError(f"WuzAPI retornou resposta não JSON (HTTP {response.status_code})") from None
                     if response.status_code >= 300 or (isinstance(result, dict) and result.get("success") is False):
-                        safe = redact(result, (self.admin_token, token))
-                        raise ToolError(f"WuzAPI HTTP {response.status_code}: {json.dumps(safe, ensure_ascii=False)[:1000]}")
+                        raise ToolError(f"WuzAPI recusou a operação (HTTP {response.status_code})")
                     return result
         except httpx.RequestError:
             raise ToolError("Falha de rede ou timeout. Resultado pode estar incerto; não repita envios automaticamente.") from None
@@ -101,10 +100,14 @@ class Backend:
     async def instance_token(self, instance_id: str) -> str:
         result = unpack(await self.request("GET", f"/admin/users/{segment(instance_id)}"))
         users = result if isinstance(result, list) else [result]
-        for user in users:
-            if isinstance(user, dict) and user.get("id") == instance_id and user.get("token"):
-                return user["token"]
-        raise ToolError("Instância não encontrada")
+        matches = [user for user in users if isinstance(user, dict) and user.get("id") == instance_id]
+        if len(matches) == 1:
+            token = matches[0].get("token")
+            if isinstance(token, str) and token and token.isascii() and token.isprintable() and not any(
+                char.isspace() for char in token
+            ):
+                return token
+        raise ToolError("Instância não encontrada ou credencial incompatível")
 
     async def instance_request(self, instance_id, method, path, body=None, query=None):
         token = await self.instance_token(instance_id)

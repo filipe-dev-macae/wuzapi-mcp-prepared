@@ -13,7 +13,7 @@ administrativo ou a todas as instâncias.
 | Escopo | Acesso |
 | --- | --- |
 | `read` | Consultas, listagem e catálogo; alguns endpoints POST de consulta exigem `write` conservadoramente |
-| `send` | Texto, botões e endpoints `/chat/send/*` |
+| `send` | Texto, botões, `/chat/send/*`, reações, votos e publicação de status |
 | `write` | Pareamento, sessão, configurações e outras mutações não administrativas |
 | `admin` | Criar, editar e excluir instâncias; configurações administrativas globais |
 
@@ -67,8 +67,8 @@ primeira etapa de uma troca planejada.
   recebe IDs de instância para operar, não seus tokens internos.
 - QR Code e código de pareamento são retornados somente para a ação de
   vinculação solicitada; tratá-los como segredos temporários.
-- A API WuzAPI e o MCP escutam apenas em loopback. Só o MCP deve ser publicado
-  via HTTPS. Não publicar o dashboard ou a porta 8081 diretamente.
+- Mantenha WuzAPI, MCP e atendimento em loopback. Qualquer publicação do
+  MCP exige HTTPS e validação prévia das fronteiras descritas abaixo.
 - A ponte HTTP não segue redirects nem aceita URL de destino fornecida pelo
   chamador. `api_call` só admite métodos/caminhos do catálogo extraído do upstream.
 - Chamadas HTTP têm timeout e limite de corpo/resposta de 32 MiB. Não há retry
@@ -125,9 +125,41 @@ para o mesmo `action_id`. Leitura e presença deduplicam por efeito e evento
 mesmo com outro `action_id`. Preserve o SQLite ao recuperar a instalação.
 Uma chave válida continua autorizando novas ações conforme a política local.
 
-A rota HTTP recusa imagens remotas e prévias que acionariam buscas no
-upstream. Links de texto e de botões usam allowlist HTTPS. No fluxo interno
-do atendimento, mídia remota e prévia opcional continuam sujeitas à allowlist.
-Ela não controla DNS nem redirecionamentos do WuzAPI. Para usar esses recursos
-no destino, restrinja a saída do upstream contra redes internas, loopback e
-metadados e valide redirects e resolução no ambiente de instalação.
+A rota HTTP e o fluxo interno recusam mídia remota e prévias. Links de texto
+e de botões usam a allowlist HTTPS do atendimento. A fila de atendimento fica
+vinculada a uma única instância. O startup verifica o vínculo em leitura antes
+de alterar um SQLite existente e recusa vínculos ausentes, inválidos ou
+divergentes. Na migração, um `instance_id` explícito e divergente em `events`
+ou `activity` bloqueia o vínculo. O comando aceita IDs ausentes ou nulos após
+a confirmação e não infere vínculo pelo histórico. A procedência dos registros
+sem ID e das transcrições, cuja tabela não tem coluna `instance_id`, depende
+da revisão manual da base e dos contatos. O comando não comprova essa
+procedência. Revise também as mídias antes de confirmar a instância. O
+procedimento requer o serviço parado e um backup SQLite verificado antes de
+gravar o vínculo.
+[Procedimento de instalação](INSTALL.md#vincular-um-sqlite-legado-à-instância)
+
+## Bloqueios no destino
+
+- O MCP recusa prévias de texto, mídia remota e downloads por URL ou
+  `DirectPath`, inclusive em destinos que parecem públicos. Envie mídia em
+  data URL base64. Links CTA são conteúdo entregue ao destinatário. O
+  atendimento mantém `require_link_preview: false`. A preparação de mídia
+  recebida que depende de download MCP fica indisponível.
+- Configure destinos de webhook, proxy e S3 pela operação privada do WuzAPI,
+  com autorização do titular. O MCP bloqueia essas mutações e as mutações
+  administrativas genéricas. Use `create_instance` e `delete_instance` para
+  provisionamento via MCP. O catálogo dinâmico só expõe rotas já revisadas.
+- O bloqueio em código cobre os caminhos conhecidos da revisão empacotada.
+  A operação do WuzAPI ainda depende da revisão instalada, dos destinos
+  preexistentes, de DNS, do tratamento de redirecionamentos e da política de
+  saída da VPS. Antes de publicar, valide a revisão real, a segregação das
+  portas internas e o bloqueio de acesso a loopback, redes privadas e
+  serviços de metadados pelas rotas de saída que resolvem destinos externos.
+  Confirme a associação exclusiva entre cada token WuzAPI e sua instância,
+  incluindo instâncias provisionadas fora do MCP. Revise o que o WuzAPI e os
+  proxies registram antes de habilitar acesso público.
+- Mantenha o despacho desabilitado até validar o isolamento de credenciais,
+  arquivos, processos e rede no host de destino com canários sintéticos.
+  Valide também a contenção do decodificador de mídia e dos processos auxiliares.
+  A configuração local e os testes com mocks não comprovam essa fronteira.

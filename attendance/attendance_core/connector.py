@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 import hashlib
-import hmac
 import json
 import re
 import sqlite3
@@ -15,7 +14,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response, FileResponse
 from starlette.routing import Route
-from .bridge import private_text
+from .bridge import bearer_matches, private_text
 
 
 def endpoint(value):
@@ -79,7 +78,7 @@ class SerialSession:
                 result=await self.call('POST',prefix+'/messages',body)
                 if result.status_code!=202:
                     with self.db() as db:db.execute("UPDATE jobs SET state=? WHERE id=?",('retry' if result.status_code in {401,403,429} else 'uncertain',ident))
-                    return Response(result.content,status_code=result.status_code,media_type='application/json')
+                    return JSONResponse({'error':'upstream rejected request'},result.status_code if result.status_code >= 400 else 502)
                 receipt=result.json();deliveries=receipt['deliveries']
                 if len(deliveries)!=1 or deliveries[0]['recipientAgentId']!=self.agent or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',deliveries[0]['id']):
                     raise ValueError('invalid receipt')
@@ -95,7 +94,7 @@ def app_for(agent_id,automation_dir,key_file,transport=None,*,state_dir=None,bac
     session=SerialSession(agent_id,automation_dir,Path(state_dir)/'sessions.sqlite',transport) if state_dir else None
     async def invoke(request):
         key=private_text(Path(key_file))
-        if len(key)<32 or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+key):return JSONResponse({'error':'unauthorized'},401)
+        if not bearer_matches(request,key):return JSONResponse({'error':'unauthorized'},401)
         raw=bytearray()
         async for chunk in request.stream():
             raw.extend(chunk)
@@ -112,16 +111,17 @@ def app_for(agent_id,automation_dir,key_file,transport=None,*,state_dir=None,bac
             if not valid:return JSONResponse({'error':'operation not allowed'},403)
             local=session or SerialSession(agent_id,automation_dir,Path(key_file).parent/'read-sessions.sqlite',transport)
             result=await local.call(method,path)
-            return Response(result.content,status_code=result.status_code,media_type='application/json')
+            if result.status_code != 200:return JSONResponse({'error':'upstream unavailable'},result.status_code if result.status_code >= 400 else 502)
+            return Response(result.content,status_code=200,media_type='application/json')
         except (ValueError,KeyError,TypeError):return JSONResponse({'error':'invalid request'},400)
         except (OSError,httpx.HTTPError):return JSONResponse({'error':'upstream uncertain'},502)
     async def status(request):
         key=private_text(Path(key_file))
-        if not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+key):return JSONResponse({'error':'unauthorized'},401)
+        if not bearer_matches(request,key):return JSONResponse({'error':'unauthorized'},401)
         return JSONResponse({'mode':'dedicated_serial_reset','persistent':session is not None})
     async def image(request):
         key=private_text(Path(backend_key_file)) if backend_key_file else ''
-        if not key or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+key):return JSONResponse({'error':'unauthorized'},401)
+        if not bearer_matches(request,key):return JSONResponse({'error':'unauthorized'},401)
         ident=request.path_params['ident']
         if not re.fullmatch('[a-f0-9]{64}',ident) or not backend_url or not media_dir:return JSONResponse({'error':'invalid media'},400)
         async with httpx.AsyncClient(timeout=30,trust_env=False,follow_redirects=False) as client:
@@ -142,7 +142,7 @@ def app_for(agent_id,automation_dir,key_file,transport=None,*,state_dir=None,bac
         return JSONResponse({'media_path':str(path.resolve())})
     async def result_file(request):
         key=private_text(Path(key_file))
-        if len(key)<32 or not hmac.compare_digest(request.headers.get('authorization',''),'Bearer '+key):return JSONResponse({'error':'unauthorized'},401)
+        if not bearer_matches(request,key):return JSONResponse({'error':'unauthorized'},401)
         ident=request.path_params['ident']
         if not state_dir or not re.fullmatch('[a-f0-9]{32}',ident):return JSONResponse({'error':'invalid result'},400)
         directory=Path(state_dir)/'results'

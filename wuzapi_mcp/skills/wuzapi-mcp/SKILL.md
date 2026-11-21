@@ -31,7 +31,7 @@ deixou de ser confiável; isso não dispensa autenticação e autorização do e
 
 | Necessidade | Caminho |
 | --- | --- |
-| Texto com preview nativo | `send_text(link_preview=true)` |
+| Texto com link | `send_text(link_preview=false)` |
 | Botões, inclusive copiar código | `send_buttons`; `copy` exige `copy_code` |
 | Imagem e botão na mesma mensagem | `send_buttons(image=...)`; é card montado |
 | Carrossel | `api_call` no endpoint descoberto; conversa individual, 2–10 cards |

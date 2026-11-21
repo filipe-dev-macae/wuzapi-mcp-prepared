@@ -31,6 +31,13 @@ def private_text(path):
     return path.read_text().strip()
 
 
+def bearer_matches(request, key):
+    values = request.headers.getlist("authorization")
+    return len(key) >= 32 and len(values) == 1 and hmac.compare_digest(
+        values[0].encode("latin-1"), b"Bearer " + key.encode()
+    )
+
+
 log = logging.getLogger("wuzapi_bridge")
 MAX_BODY = 8 * 1024 * 1024
 PRIVATE_JID = re.compile(r"[0-9]+@(s\.whatsapp\.net|lid)\Z")
@@ -229,7 +236,7 @@ def normalize(body, content_type, config, now):
 
 
 class Bridge:
-    def __init__(self, config_path, database, transport=None, cli_runner=None):
+    def __init__(self, config_path, database, transport=None, cli_runner=None, *, recover_interrupted=True):
         self.config_path = Path(config_path)
         self.database = Path(database)
         self.transport = transport
@@ -247,10 +254,15 @@ class Bridge:
                 if col not in existing_cols:
                     db.execute(f"ALTER TABLE events ADD COLUMN {col} TEXT")
             db.execute("CREATE TABLE IF NOT EXISTS runtime_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            # An interrupted execution or POST must never be replayed blindly.
-            db.execute("UPDATE events SET state='uncertain' WHERE state IN ('dispatching', 'running')")
+            if recover_interrupted:
+                self.recover_interrupted(db)
         self.database.chmod(0o600)
         self.retry_after = 0
+
+    @staticmethod
+    def recover_interrupted(db):
+        # An interrupted execution or POST must never be replayed blindly.
+        db.execute("UPDATE events SET state='uncertain' WHERE state IN ('dispatching', 'running')")
 
     @contextmanager
     def db(self):

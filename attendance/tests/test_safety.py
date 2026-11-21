@@ -13,7 +13,7 @@ from attendance_core.bridge import private_text
 def setup():
     t=test_attendance.AttendanceTests();t.setUp()
     t.now=time.time()
-    c=json.loads(t.config.read_text());c.update(dispatch_enabled=True)
+    c=json.loads(t.config.read_text());c.update(dispatch_enabled=True,context_isolation_verified=True)
     t.config.write_text(json.dumps(c))
     t.receive('incoming')
     with t.bridge.db() as db:db.execute("UPDATE events SET state='submitted'")
@@ -23,21 +23,35 @@ def setup():
 def action(t, **kw):
     return dict(chat_jid='12025550121@s.whatsapp.net',event_id='incoming',action_id='answer-1',operation='text',body={'Body':'Olá'},**kw)
 
-@pytest.mark.parametrize('required,supplied,expected', [
-    (True, None, True), (True, False, True), (True, True, True),
-    (False, None, None), (False, False, False), (False, True, True),
+@pytest.mark.parametrize("required,supplied", [
+    (True, None), (True, False), (False, True), (False, None), (False, False),
 ])
-async def test_preview_policy_is_per_deployment_and_preserves_idempotency(setup, required, supplied, expected):
-    t=setup;calls=[]
-    cfg=json.loads(t.config.read_text());cfg.update(require_link_preview=required,online_hours_guard_enabled=False,allowed_url_hosts=['example.com']);t.config.write_text(json.dumps(cfg))
-    async def send(v):calls.append(v);return SimpleNamespace(is_error=False,data={},content=[])
-    t.bridge.call_mcp=send
-    request=action(t);request['body']={'Body':'Veja https://example.com/produto'}
-    if supplied is not None:request['body']['LinkPreview']=supplied
-    assert (await t.bridge.action(request))['status']=='accepted'
-    assert (await t.bridge.action(request))['status']=='accepted'
-    assert len(calls)==1 and calls[0]['body'].get('LinkPreview') is expected
-    assert request['body'].get('LinkPreview') is supplied
+async def test_preview_block_precedes_dispatch_and_preserves_idempotency(setup, required, supplied):
+    t = setup
+    calls = []
+    cfg = json.loads(t.config.read_text())
+    cfg.update(require_link_preview=required, online_hours_guard_enabled=False, allowed_url_hosts=["example.com"])
+    t.config.write_text(json.dumps(cfg))
+
+    async def send(value):
+        calls.append(value)
+        return SimpleNamespace(is_error=False, data={}, content=[])
+
+    t.bridge.call_mcp = send
+    request = action(t)
+    request["body"] = {"Body": "Veja https://example.com/produto"}
+    if supplied is not None:
+        request["body"]["LinkPreview"] = supplied
+    if required or supplied:
+        with pytest.raises(ValueError, match="remote preview unavailable"):
+            await t.bridge.action(request)
+        assert not calls
+    else:
+        assert (await t.bridge.action(request))["status"] == "accepted"
+        assert (await t.bridge.action(request))["status"] == "accepted"
+        assert len(calls) == 1
+        assert calls[0]["body"].get("LinkPreview") is supplied
+
 
 @pytest.mark.parametrize('operation,body', [
     ('presence', {'State':'composing'}),
@@ -74,9 +88,8 @@ async def test_required_preview_only_applies_to_allowlisted_https_text_links(set
     t.bridge.call_mcp=send
 
     linked=action(t);linked['body']={'Body':'Veja https://example.com/menu','LinkPreview':False}
-    assert (await t.bridge.action(linked))['status']=='accepted'
-    assert calls[-1]['path_template']=='/chat/send/text'
-    assert calls[-1]['body']['LinkPreview'] is True
+    with pytest.raises(ValueError, match="remote preview unavailable"):
+        await t.bridge.action(linked)
 
     plain=action(t);plain['action_id']='plain';plain['body']={'Body':'Mensagem sem link'}
     assert (await t.bridge.action(plain))['status']=='accepted'
@@ -85,7 +98,7 @@ async def test_required_preview_only_applies_to_allowlisted_https_text_links(set
     untrusted=action(t);untrusted['action_id']='untrusted';untrusted['body']={'Body':'Veja https://outside.example/menu'}
     with pytest.raises(ValueError,match='url host not in allowed_url_hosts'):
         await t.bridge.action(untrusted)
-    assert len(calls)==2
+    assert len(calls)==1
 
 
 async def test_reply_buttons_use_the_mcp_payload_without_link_preview(setup, monkeypatch):
@@ -528,3 +541,48 @@ async def test_action_http_replays_only_the_receipt_and_hides_upstream_details(s
     assert len(calls) == 1
     assert calls[0]["body"]["Phone"] == request["chat_jid"]
     assert calls[0]["body"]["LinkPreview"] is False
+
+
+async def test_internal_action_requires_isolation_and_current_instance(setup):
+    t = setup
+    config = json.loads(t.config.read_text())
+
+    async def no_dispatch(_):
+        pytest.fail("must reject before MCP")
+
+    t.bridge.call_mcp = no_dispatch
+    config["context_isolation_verified"] = False
+    t.config.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="attendance disabled"):
+        await t.bridge.action(action(t))
+    config.update(context_isolation_verified=True, instance_ids=["different-store"])
+    t.config.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="configured instance changed"):
+        await t.bridge.action(action(t))
+    with pytest.raises(ValueError, match="database belongs to another instance"):
+        type(t.bridge)(t.config, t.bridge.database)
+
+
+async def test_connector_rejects_duplicate_bearer_and_hides_upstream_error(tmp_path):
+    for name, value in [("url", "http://127.0.0.1:1234"), ("token", "t" * 40), ("key", "k" * 40)]:
+        path = tmp_path / name
+        path.write_text(value)
+        path.chmod(0o600)
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        return httpx.Response(502, text="synthetic-token and synthetic-contact@example.invalid")
+
+    app = connector_app("agent-test", tmp_path, tmp_path / "key", httpx.MockTransport(upstream),
+                        state_dir=tmp_path / "state")
+    token = "Bearer " + "k" * 40
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+        request = {"method": "GET", "path": "/v1/agents/agent-test/pending"}
+        denied = await client.post("/invoke", headers=[("Authorization", token), ("Authorization", token)], json=request)
+        assert denied.status_code == 401
+        assert not calls
+        result = await client.post("/invoke", headers={"Authorization": token}, json=request)
+        assert result.status_code == 502
+        assert result.json() == {"error": "upstream unavailable"}
+        assert len(calls) == 1

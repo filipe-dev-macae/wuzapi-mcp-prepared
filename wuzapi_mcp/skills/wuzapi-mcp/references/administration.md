@@ -46,16 +46,11 @@ instâncias temporárias, preservando a conta principal.
 
 Configurações extras são descobertas com `api_operations`/`api_schema`:
 
-- Webhooks: `configure_webhook` configura o destino/eventos, mas este MCP não
-  recebe eventos para o cliente. É necessário um receptor acessível pelo WuzAPI.
-  Assinatura HMAC teve recebimento real validado. Nunca revele a chave; conferir
-  a assinatura pertence ao receptor. Requisição sem assinatura foi rejeitada.
-- Histórico: configuração altera armazenamento de conversas; respeite a
+- Webhook, proxy e S3 exigem configuração pela operação local e privada do
+  WuzAPI, com autorização do titular. Preserve a chave HMAC e valide a assinatura
+  no receptor. A configuração desses destinos está bloqueada no MCP.
+- Histórico: configuração altera armazenamento de conversas. Respeite a
   política do titular e restaure configurações temporárias autorizadas.
-- Proxy: use somente serviço autorizado. Configuração desativada foi testada;
-  tráfego por proxy real não foi. O endpoint aceita HTTP/SOCKS5 na versão validada.
-- S3: configurações desativadas foram gravadas/consultadas; upload para bucket
-  real não foi validado. Não crie bucket, despesa ou credenciais por inferência.
 - Recado/perfil: é alteração global da conta. Alteração autorizada do recado
   falhou no WhatsApp; valor anterior ficou intacto. Não equivale a Status de 24h.
 

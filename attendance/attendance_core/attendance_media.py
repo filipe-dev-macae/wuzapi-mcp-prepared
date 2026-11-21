@@ -41,19 +41,7 @@ def capture(value, payload, key, directory):
             payload['media_status'] = 'pending'
         except (ValueError, TypeError): payload['media_status'] = 'invalid_media'
     else:
-        # The media keys remain private; never place them in the agent event.
-        mapping = {'URL':'Url','directPath':'DirectPath','mediaKey':'MediaKey','mimetype':'Mimetype','fileEncSHA256':'FileEncSHA256','fileSHA256':'FileSHA256','fileLength':'FileLength'}
-        body = {target:node[key] for key,target in mapping.items() if key in node}
-        if {'Url','MediaKey','Mimetype','FileSHA256','FileLength'} <= body.keys() and int(body['FileLength']) <= MAX_BYTES:
-            # Only WhatsApp media download references, never arbitrary customer URLs.
-            from urllib.parse import urlsplit
-            host = urlsplit(body['Url']).hostname or ''
-            if not (host == 'mmg.whatsapp.net' or host.endswith('.whatsapp.net')):
-                payload['media_status'] = 'invalid_media_host'; return
-            request = directory / (key + '.request.json')
-            request.write_text(json.dumps(body)); request.chmod(0o600)
-            payload['media_status'] = 'download_pending'
-        else: payload['media_status'] = 'missing_media'
+        payload['media_status'] = 'missing_media'
     payload['media_id'] = key
 
 async def prepare(payload, directory, download):

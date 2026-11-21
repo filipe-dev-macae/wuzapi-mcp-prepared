@@ -8,6 +8,30 @@ from wuzapi_mcp import maintenance as ops
 from wuzapi_mcp.catalog import generate
 
 
+@pytest.mark.parametrize("returncode", [0, 7])
+def test_run_suppresses_command_output_in_log(monkeypatch, tmp_path, returncode):
+    logfile = tmp_path / "commands.log"
+    marker = "PII-token-sintetico"
+    stdout = f"saida {marker}\n"
+    stderr = f"erro {marker}\n"
+    monkeypatch.setenv("WUZAPI_COMMAND_LOG", str(logfile))
+    monkeypatch.setattr(
+        ops.subprocess, "run",
+        lambda args, **kwargs: ops.subprocess.CompletedProcess(args, returncode, stdout, stderr),
+    )
+    args = ("/caminho/sintetico/comando", "--argumento-sintetico")
+
+    if returncode:
+        with pytest.raises(RuntimeError, match=r"^Falhou comando, exit=7$"):
+            ops.run(*args)
+    else:
+        assert ops.run(*args) == stdout.strip()
+
+    log = logfile.read_text()
+    assert marker not in log
+    assert log == f"\n--- comando: exit {returncode} ---\nstdout/stderr suprimidos\n"
+
+
 @pytest.fixture
 def runtime(tmp_path):
     root = tmp_path / "runtime"

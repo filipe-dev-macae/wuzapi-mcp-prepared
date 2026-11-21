@@ -867,7 +867,7 @@ async def run_cli_turn(
         except SandboxUnavailable:
             return {"ok": False, "answer": None, "error": "sandbox_unavailable"}
         except TimeoutError:
-            log.warning("CLI execution timed out for engine=%s job=%s", engine, job_id)
+            log.warning("CLI execution timed out for engine=%s", engine)
             return {"ok": False, "answer": None, "error": "timeout"}
         except asyncio.CancelledError:
             raise
@@ -886,10 +886,9 @@ async def run_cli_turn(
             if returncode != 0:
                 err_code = classify_cli_error(returncode, stdout_text, stderr_text)
                 log.warning(
-                    "Codex CLI failed (code=%s, category=%s): %s",
+                    "Codex CLI failed (code=%s, category=%s)",
                     returncode,
                     err_code,
-                    redact_log_text(stderr_text or stdout_text),
                 )
                 return {"ok": False, "answer": None, "error": err_code}
             parsed = parse_codex_output(
@@ -914,10 +913,9 @@ async def run_cli_turn(
         )
         if not parsed["ok"]:
             log.warning(
-                "Antigravity CLI failed (code=%s, category=%s): %s",
+                "Antigravity CLI failed (code=%s, category=%s)",
                 returncode,
                 parsed["error"],
-                redact_log_text(stderr_text or stdout_text),
             )
         return _resolve_job_actions(
             parsed,

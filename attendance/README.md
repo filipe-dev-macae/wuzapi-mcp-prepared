@@ -34,7 +34,7 @@ O CLI tem exclusivamente o papel de interpretar a conversa e propor ações estr
 - **Canários operacionais sem modelo**: `verify_codex_isolation()` exige `bwrap` e confirma que o subprocesso não vê o home/checkout do host, não lê uma credencial sintética, não grava no workspace, consegue gravar somente o diretório de resultados e não consegue abrir socket de loopback. Em Linux sem `bwrap`, a chamada falha fechado. `probe_cli` continua sendo apenas uma inspeção de flags e não declara isolamento verificado.
 - **Antigravity desativado para execução real**: a observação anterior de ferramentas gerais (incluindo ferramentas MCP/mensagens) não foi resolvida por uma política comprovável. `run_cli_turn()` recusa Antigravity sem runner simulado; `--sandbox` sozinho não é aceito como prova de isolamento.
 - **Uma execução por trabalho**: cada evento elegível inicia um subprocesso novo, sem shell do backend (`asyncio.create_subprocess_exec`), com caminho absoluto do binário, ambiente allowlistado, home/results exclusivos (`0700`) removidos ao final do turno. A sandbox externa também impede que comandos derivados leiam `hmac.key`, `action.key`, `mcp.key`, banco SQLite ou configurações fora do trabalho.
-- **Histórico controlado pelo backend**: o histórico recente e solicitações anteriores pendentes (`earlier_history`) vêm do SQLite do backend, filtrados estritamente por `instance_id` e `chat_jid`.
+- **Histórico controlado pelo backend**: o histórico recente e as solicitações anteriores pendentes (`earlier_history`) vêm do SQLite exclusivo do atendimento, vinculado a uma única instância. Na tabela `transcript`, o backend compara o `chat_jid` com a coluna `chat`. A tabela não tem coluna `instance_id`. Antes de confirmar o vínculo de uma base legada, revise manualmente a procedência da base e dos contatos. Registros sem ID e transcrições não permitem atribuição automática a uma instância.
 - **Persistência antes do envio e idempotência**: o ID estável do trabalho (`job_id = "wuzapi-" + event_key`) e o resultado validado (`answer`) são gravados no SQLite antes de iniciar qualquer chamada ao MCP. Todas as operações com efeito de mensagem ou reação (`text`, `buttons`, `carousel` e `react`) persistem chave estável (`AVBOT...`), digest em `action_payload`, vínculo em `event_outgoing` e estado `attempting` → `accepted` / `uncertain` em `outgoing`, impedindo replay cego após timeout, falha ou reinício.
 - **Troca explícita de provedor**: não altere para `antigravity` em operação real. Mudanças de engine exigem fila drenada/reconciliada; somente Codex com canários aprovados pode executar trabalho.
 
@@ -165,9 +165,9 @@ segredos, portas, diretórios e webhook de cada processo. Use credenciais MCP co
 escopo por instância. Concorrência entre processos, failover, multi-tenancy num
 único processo e atendimento sem perda ainda precisam de validação.
 
-O escopo `write` é necessário para presença, leitura, reação e download de mídia
-no catálogo atual. Ele também autoriza outras alterações na instância
-permitida pelo MCP. Mantenha a chave no backend de atendimento.
+O escopo `write` autoriza presença, marcação de leitura e outras alterações na
+instância permitida. Reações exigem `send`. Mantenha a chave no backend de
+atendimento. A preparação de mídia depende dos bytes inline no evento.
 
 ## Containers
 
@@ -195,3 +195,6 @@ backend ficam no backend. Para uma futura integração, implemente uma consulta
 de leitura no backend com destino fixo, credencial dedicada, timeout e
 validação da resposta. Injete apenas os campos necessários no contexto
 ou encaminhe a tarefa para um operador autorizado fora do subprocesso.
+
+Mantenha `require_link_preview: false`. Ações internas e HTTP rejeitam mídia remota
+e prévias. Consulte os [bloqueios no destino](../docs/SECURITY.md#bloqueios-no-destino).

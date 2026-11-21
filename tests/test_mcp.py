@@ -55,7 +55,7 @@ async def test_keys_invalid_revoked_and_private(keys):
         keys.entries()
 
 
-async def test_mixed_buttons_and_preview_mapping(keys, backend, monkeypatch):
+async def test_mixed_buttons_and_preview_disabled(keys, backend, monkeypatch):
     api, calls = backend
     access = await keys.verify_token(KEY)
     monkeypatch.setattr(server, "get_access_token", lambda: access)
@@ -75,8 +75,8 @@ async def test_mixed_buttons_and_preview_mapping(keys, backend, monkeypatch):
         assert len(payload["Id"]) == 32
         assert payload["Envelope"] == "original"
         await client.call_tool("send_text", {"instance_id": "one", "phone": "12025550103",
-                                            "text": "https://example.com", "link_preview": True})
-        assert json.loads(calls[-1].content)["LinkPreview"] is True
+                                            "text": "https://example.com", "link_preview": False})
+        assert json.loads(calls[-1].content)["LinkPreview"] is False
 
 
 async def test_scopes_instances_and_revocation_enforced(keys, backend, monkeypatch):
@@ -172,3 +172,80 @@ def test_history_embedded_json_redacts_message_and_media_keys():
     assert result["text_content"] == '{"token":"texto do usuário"}'
     assert redact({"data_json": ""}) == {"data_json": ""}
     assert redact({"data_json": '{"token":'})["data_json"] == "[REDACTED: invalid data_json]"
+
+
+async def test_fetch_paths_blocked_before_upstream(keys, backend, monkeypatch):
+    api, calls = backend
+    access = await keys.verify_token(KEY)
+    monkeypatch.setattr(server, "get_access_token", lambda: access)
+    async with Client(server.create_server(api, keys)) as client:
+        for url in [
+            "http://127.0.0.1/x", "http://10.0.0.1/x", "https://[::1]/x",
+            "https://demo:invalid@host.invalid/x", "https://redirect.invalid/x",
+        ]:
+            cases = [
+                ("send_buttons", {"phone": "12025550103", "text": "test",
+                                  "buttons": [{"type": "reply", "title": "test"}], "image": url}),
+                ("send_text", {"phone": "12025550103", "text": url, "link_preview": True}),
+                ("configure_webhook", {"url": url}),
+            ]
+            for path, body in [
+                ("/chat/send/image", {"iMaGe": url}),
+                ("/chat/send/sticker", {"ſticker": url}),
+                ("/chat/send/carousel", {"Cards": [{"iMaGe": url}]}),
+                ("/chat/send/text", {"linkPreview": True, "Body": url}),
+                ("/chat/downloadimage", {"Url": url}),
+                ("/session/proxy", {"ProxyURL": url}),
+                ("/session/s3/config", {"endpoint": url}),
+                ("/admin/users", {"Webhook": url}),
+            ]:
+                cases.append(("api_call", {"method": "POST", "path_template": path,
+                                           "body": body, "confirmed": True}))
+            for tool, args in cases:
+                response = await client.call_tool(tool, {"instance_id": "one", **args}, raise_on_error=False)
+                assert response.is_error, (tool, args)
+        assert not calls
+        result = await client.call_tool("api_call", {
+            "method": "POST", "path_template": "/chat/send/image", "instance_id": "one",
+            "body": {"Image": "data:image/png;base64,dGVzdA=="}, "confirmed": True,
+        })
+        assert not result.is_error
+        assert len(calls) == 2
+
+
+async def test_generic_authorization_and_unknown_catalog_entries_fail_closed(keys, backend, monkeypatch):
+    api, calls = backend
+    entries = keys.entries()
+    entries[0].update(scopes=["read", "write", "admin"], instances=["one"])
+    keys.path.write_text(json.dumps(entries))
+    access = await keys.verify_token(KEY)
+    monkeypatch.setattr(server, "get_access_token", lambda: access)
+    operations = [*server.load_operations(), {"method": "POST", "path": "/future/fetch"}]
+    async with Client(server.create_server(api, keys, operations=operations)) as client:
+        cases = [
+            {"method": "GET", "path_template": "/session/status", "instance_id": "two"},
+            {"method": "GET", "path_template": "/session/status", "instance_id": "one", "query": {"TOKEN": "fake"}},
+            {"method": "GET", "path_template": "/admin/users"},
+            {"method": "POST", "path_template": "/chat/react", "instance_id": "one", "confirmed": True},
+            {"method": "POST", "path_template": "/future/fetch", "instance_id": "one", "confirmed": True},
+        ]
+        for args in cases:
+            assert (await client.call_tool("api_call", args, raise_on_error=False)).is_error
+        assert not calls
+
+
+async def test_duplicate_key_digest_invalidates_registry(keys):
+    entries = keys.entries()
+    keys.path.write_text(json.dumps([*entries, dict(entries[0], name="alias", instances=["one"])]))
+    assert await keys.verify_token(KEY) is None
+
+
+async def test_upstream_errors_never_expose_values(caplog):
+    marker = "synthetic-contact@example.invalid"
+    token = "unknown-synthetic-token"
+    api = Backend("http://127.0.0.1:8081", ADMIN, httpx.MockTransport(
+        lambda request: httpx.Response(400, json={"error": f"{marker} {token} {ADMIN}"})
+    ))
+    with pytest.raises(ToolError, match="HTTP 400") as caught:
+        await api.request("GET", "/health")
+    assert all(value not in str(caught.value) + caplog.text for value in (marker, token, ADMIN))
