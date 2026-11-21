@@ -1,0 +1,13 @@
+[Unit]
+Description=Scoped local WuzAPI attendance connector
+After=wuzapi-mcp.service
+[Service]
+WorkingDirectory=/opt/exemplo-wuzapi/mcp/attendance
+EnvironmentFile=%h/.config/wuzapi-attendance/connector.env
+ExecStart=/opt/exemplo-wuzapi/mcp/attendance/.venv/bin/wuzapi-attendance-connector --agent ${AGENT_ID} --automation-dir %h/.config/OpenBot/automation --key-file %h/.config/wuzapi-attendance/connector.key --state-dir %h/.local/share/wuzapi-attendance-connector --backend-url ${ATTENDANCE_URL} --backend-key-file %h/.config/wuzapi-attendance/action.key --media-dir ${ATTENDANCE_MEDIA_DIR}
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

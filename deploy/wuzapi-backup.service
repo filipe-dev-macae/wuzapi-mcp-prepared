@@ -1,0 +1,13 @@
+[Unit]
+Description=Backup consistente do WuzAPI, sessões e credenciais
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/exemplo-wuzapi/mcp
+EnvironmentFile=%h/wuzapi/secrets/mcp.env
+ExecStart=/opt/exemplo-wuzapi/mcp/.venv/bin/python -m wuzapi_mcp.maintenance backup
+TimeoutStartSec=5min
+UMask=0077
+StandardOutput=append:%h/wuzapi/logs/backup.log
+StandardError=inherit
+NoNewPrivileges=true

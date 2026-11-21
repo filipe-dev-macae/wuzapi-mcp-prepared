@@ -1,0 +1,14 @@
+[Unit]
+Description=Atualização automática WuzAPI e catálogo MCP com backup e rollback
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/exemplo-wuzapi/mcp
+EnvironmentFile=%h/wuzapi/secrets/mcp.env
+Environment=GOMAXPROCS=2
+ExecStart=/opt/exemplo-wuzapi/mcp/.venv/bin/python -m wuzapi_mcp.maintenance update
+TimeoutStartSec=30min
+UMask=0077
+StandardOutput=append:%h/wuzapi/logs/update.log
+StandardError=inherit
+NoNewPrivileges=true

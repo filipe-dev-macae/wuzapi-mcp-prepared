@@ -1,0 +1,18 @@
+[Unit]
+Description=WuzAPI MCP autenticado (Streamable HTTP)
+After=wuzapi.service
+
+[Service]
+WorkingDirectory=/opt/exemplo-wuzapi/mcp
+EnvironmentFile=%h/wuzapi/secrets/mcp.env
+ExecStart=/opt/exemplo-wuzapi/mcp/.venv/bin/python -m wuzapi_mcp.server
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+StandardOutput=append:%h/wuzapi/logs/mcp.log
+StandardError=inherit
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
