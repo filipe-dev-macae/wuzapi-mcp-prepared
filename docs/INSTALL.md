@@ -217,6 +217,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now attendance.service
 ```
 
+A unidade cria `/var/lib/exemplo-atendimento` para a conta de serviço com
+permissões `0700`. Se mudar o diretório de estado, ajuste também
+`StateDirectory=` e os caminhos da unidade e da configuração.
+
 Consulte os requisitos e a validação pendente em
 [atendimento](../attendance/README.md).
 

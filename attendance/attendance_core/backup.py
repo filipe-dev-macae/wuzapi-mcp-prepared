@@ -22,7 +22,8 @@ def snapshot(source,destination):
     source=Path(source);destination=Path(destination)
     with exclusive(source):
         destination.mkdir(mode=0o700,parents=True,exist_ok=False)
-        with sqlite3.connect('file:'+str(source/'bridge.sqlite')+'?mode=ro',uri=True) as src:
+        database_uri = (source / 'bridge.sqlite').absolute().as_uri()
+        with sqlite3.connect(database_uri + '?mode=ro', uri=True) as src:
             with sqlite3.connect(destination/'bridge.sqlite') as dst:src.backup(dst)
         media=source/'media-inbox'
         if media.exists():

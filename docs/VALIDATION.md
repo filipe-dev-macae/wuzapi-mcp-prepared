@@ -21,18 +21,19 @@ host autorizado com Codex CLI e Bubblewrap, defina
 `-k codex_isolation_canaries_pass` na suíte de atendimento. O teste abre
 um listener temporário em loopback e não chama o modelo.
 
-Na validação local desta cópia preparada, a suíte do adaptador passou 75
-testes, com um aviso de depreciação; a suíte do atendimento passou 172 testes,
-com um teste ignorado. `git diff --check` passou. O teste ignorado
-(`tests/test_cli_executor.py:949` no pacote de atendimento) exige opt-in para
-o sandbox Linux real e canários em loopback.
+Na validação local desta revisão, usando Python 3.12 e versões exatamente
+iguais aos dois arquivos `requirements.lock`, a suíte MCP passou 75 testes (um
+aviso de depreciação do FastMCP) e a suíte de atendimento passou 175 testes,
+com um teste ignorado. `pip check`, as instalações editáveis dos dois pacotes,
+a validação dos JSONs, `bash -n`, `git diff --check` e a construção dos dois
+wheels passaram; o wheel do MCP contém o catálogo e a skill empacotada. O teste
+ignorado `codex_isolation_canaries_pass` exige opt-in e não foi executado.
 
-As suítes foram executadas com o Python 3.12 já disponível em
-`/workspace/wuzapi-mcp/.venv/bin/python`, usando `PYTHONPATH` apontado para
-esta cópia preparada. O `.venv` desta cópia ainda não está provisionado.
-Após adicionar o teste de colisão do preflight, os 21 testes de
-`tests/test_instance_db.py` e a suíte completa padrão do atendimento foram
-reexecutados com sucesso. Nenhum canário real de isolamento foi executado.
+O `.venv` principal desta cópia não tinha `pip`, então o lock do MCP foi
+testado em um ambiente temporário; o lock do atendimento foi instalado em
+`attendance/.venv` (ignorado pelo Git). A unidade do atendimento foi validada
+estaticamente numa cópia temporária com `ExecStart` e `User` locais substituídos;
+o serviço não foi iniciado.
 
 ## Evidência histórica agregada
 
